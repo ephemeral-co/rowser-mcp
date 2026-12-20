@@ -92,6 +92,7 @@ fn info(tab: TabId, entry: &Entry, url: String) -> TabInfo {
         opener: entry.opener,
         last_used: None,
         busy: false,
+        crashed: false,
         handoff: None,
         options: entry.options.clone(),
     }

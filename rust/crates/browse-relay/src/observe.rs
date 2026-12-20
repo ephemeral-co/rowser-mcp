@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::domain;
 use crate::guardrails::is_restricted_url;
 use crate::protocol::short_url;
-use crate::relay::{Owner, Relay, Tab};
+use crate::relay::{DocumentResponse, Owner, Relay, Tab};
 use crate::rlog;
 use crate::tabs::real_url;
 
@@ -113,6 +113,32 @@ impl Relay {
                         && let Some(url) = event_params.get("url").and_then(Value::as_str)
                     {
                         entry.url = url.to_string();
+                    }
+                }
+                "Network.responseReceived" if root => {
+                    // Metadata only (never the body): a later aborted navigate can be explained by it.
+                    let frame = event_params.get("frameId").and_then(Value::as_str);
+                    let is_main = frame.is_none_or(|frame| Some(frame) == entry.main_frame.as_deref().or(Some(entry.target_id.as_str())));
+                    let response = &event_params["response"];
+                    if event_params.get("type").and_then(Value::as_str) == Some("Document")
+                        && is_main
+                        && let Some(url) = response.get("url").and_then(Value::as_str)
+                    {
+                        let header = |name: &str| {
+                            response
+                                .get("headers")
+                                .and_then(Value::as_object)
+                                .and_then(|headers| headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)))
+                                .and_then(|(_, value)| value.as_str())
+                                .map(str::to_string)
+                        };
+                        entry.last_document = Some(DocumentResponse {
+                            url: url.to_string(),
+                            status: response.get("status").and_then(Value::as_i64).unwrap_or(0),
+                            mime: response.get("mimeType").and_then(Value::as_str).unwrap_or("").to_string(),
+                            content_disposition: header("content-disposition"),
+                            at: Instant::now(),
+                        });
                     }
                 }
                 _ => {}

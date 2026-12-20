@@ -167,6 +167,9 @@ pub struct NavigationError {
     pub is_download: bool,
     /// A relay allowlist stop that cancelled this navigation (the stopLoading × abort race), as its user-facing warning.
     pub allowlist: Option<String>,
+    /// The document response's HTTP status when the transport could see it (204/205 mean "no content": the
+    /// navigation is aborted by design, not by an infrastructure error).
+    pub http_status: Option<u16>,
 }
 
 impl fmt::Display for NavigationError {

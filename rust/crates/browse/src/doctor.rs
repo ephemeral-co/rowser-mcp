@@ -424,6 +424,7 @@ impl Report {
             "profile": field("profile"),
             "extensionProtocol": extension_protocol,
             "pairing": field("pairing"),
+            "resources": relay_version.as_ref().and_then(|value| value.get("resources")).cloned().unwrap_or(Value::Null),
             "error": relay_error,
         });
         let (status, detail) = match relay_name {

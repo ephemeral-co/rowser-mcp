@@ -35,7 +35,10 @@ fn cdp_error(error: RpcError) -> CdpError {
         }
         RpcError::Remote(message) if crate::relay::missing_tab(&message) || message.contains("Debugger is not attached") => CdpError::TargetClosed,
         RpcError::Remote(message) | RpcError::ProtectedUi(message) | RpcError::Unattachable(message) => CdpError::Protocol(message),
-        RpcError::Closed(message) if message.contains("Target closed") || message.contains("crashed") => CdpError::TargetClosed,
+        RpcError::Closed(message) if message.contains("Target closed") => CdpError::TargetClosed,
+        // A crashed tab stays addressable (its tab entry survives): keep the crash in the message so the typed
+        // TAB_CRASHED classification can see it, instead of flattening it into a generic close.
+        RpcError::Closed(message) if message.contains("crashed") => CdpError::Protocol(message),
         RpcError::Closed(_) => CdpError::Disconnected,
     }
 }
@@ -77,13 +80,18 @@ impl TabCdp {
 impl Cdp for TabCdp {
     async fn send(&self, method: &str, params: Value, session_id: Option<&str>) -> Result<Value, CdpError> {
         let params = if params.is_null() { json!({}) } else { params };
-        let options = {
+        let navigate_url =
+            (method == "Page.navigate" && session_id.is_none()).then(|| params.get("url").and_then(Value::as_str).unwrap_or("about:blank").to_string());
+        let (options, recovering) = {
             let st = self.relay.st();
             let Some(tab) = st.tabs.get(&self.tab) else { return Err(CdpError::TargetClosed) };
-            if tab.crashed {
+            // A crashed tab's page is gone, but a reload asks Chrome for a fresh renderer: the only command allowed
+            // through, and its success clears the flag (a reattach clears it by setting the tab up again).
+            let reload = method == "Page.reload" && session_id.is_none();
+            if tab.crashed && !reload {
                 return Err(CdpError::Protocol(format!("Target crashed: tab {}", self.tab)));
             }
-            tab.options.clone()
+            (tab.options.clone(), tab.crashed && reload)
         };
         if let Some(refusal) = crate::guardrails::guard(method, &params, options.read_only, &|| self.page_urls()) {
             return Err(CdpError::Protocol(refusal));
@@ -110,20 +118,35 @@ impl Cdp for TabCdp {
         let protected = self.relay.st().tabs.get(&self.tab).and_then(Tab::extension).is_some_and(|e| e.protected_ui);
         let timeout = protected.then_some(PROTECTED_UI_TIMEOUT);
         let result = self.relay.debugger(self.tab, session_id, method, params, timeout).await.map_err(cdp_error)?;
-        // A Page.navigate Chrome aborted because the relay's allowlist stop cancelled it: report the refusal itself,
-        // never a bare ERR_ABORTED. (The reverse race, where the abort reaches the call before the stop is recorded,
-        // is resolved by the grace period in serve's error_output.)
-        if method == "Page.navigate"
-            && session_id.is_none()
+        if recovering {
+            if let Some(tab) = self.relay.st().tabs.get_mut(&self.tab) {
+                tab.crashed = false;
+                tab.touch();
+            }
+            crate::rlog!("tab.recovered", tabId = self.tab, method = method);
+        }
+        // A Page.navigate Chrome aborted: report the cause we can see instead of a bare ERR_ABORTED. The relay's
+        // allowlist stop is the refusal the agent actually hit; the document response explains a download or a
+        // 204/205 no-content answer when the network events were available. (The reverse allowlist race, where the
+        // abort reaches the call before the stop is recorded, is resolved by the grace period in serve's
+        // error_output.)
+        if let Some(url) = navigate_url.as_deref()
             && let Some(error_text) = result.get("errorText").and_then(Value::as_str).filter(|e| e.contains("ERR_ABORTED"))
-            && let Some(warning) = self.relay.take_allowlist_stop(self.tab, crate::tabs::ALLOWLIST_STOP_WINDOW)
         {
-            return Err(CdpError::Navigation(browse_core::NavigationError {
-                kind: browse_core::NavigationErrorKind::Aborted,
-                detail: error_text.to_string(),
-                is_download: result.get("isDownload").and_then(Value::as_bool).unwrap_or(false),
-                allowlist: Some(warning),
-            }));
+            let allowlist = self.relay.take_allowlist_stop(self.tab, crate::tabs::ALLOWLIST_STOP_WINDOW);
+            let document = self.relay.recent_document(self.tab, url);
+            let is_download = result.get("isDownload").and_then(Value::as_bool).unwrap_or(false)
+                || document.as_ref().is_some_and(crate::relay::DocumentResponse::is_download);
+            let http_status = document.as_ref().filter(|document| document.no_content()).and_then(|document| u16::try_from(document.status).ok());
+            if allowlist.is_some() || is_download || http_status.is_some() {
+                return Err(CdpError::Navigation(browse_core::NavigationError {
+                    kind: browse_core::NavigationErrorKind::Aborted,
+                    detail: error_text.to_string(),
+                    is_download,
+                    allowlist,
+                    http_status,
+                }));
+            }
         }
         if auto_attach {
             self.replay_children();

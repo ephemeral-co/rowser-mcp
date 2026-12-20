@@ -598,6 +598,9 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
         let compatibility = compatibility();
         body["extensionProtocol"] = compatibility["extensionProtocol"].clone();
         body["pairing"] = compatibility["pairing"].clone();
+        // Metadata-only relay health (counters, never page content): the CLI's doctor reports it alongside
+        // the relay state without needing the relay token.
+        body["resources"] = relay.attach_resources();
         if probing {
             body["installWaiting"] = true.into();
         }
@@ -1081,7 +1084,7 @@ pub async fn call_tool_with_session(
     relay.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
     let ms = started.elapsed().as_millis() as u64;
     let mut output = match outcome {
-        Ok(Ok(output)) => normalize_tool_output(&name, tab, output),
+        Ok(Ok(output)) => normalize_tool_output(relay, &name, tab, output),
         Ok(Err(error)) => {
             // A Page.navigate abort and an allowlist stop race each other: give the stop a moment to be recorded so
             // the abort can be reported as the allowlist refusal it came from, instead of a bare ERR_ABORTED.
@@ -1249,6 +1252,7 @@ pub(crate) fn error_output(relay: &Relay, name: &str, tab: Option<i64>, error: &
             .layer("relay")
             .tab(tab_id)
             .tool(name);
+        relay.note_error_code(&typed.code);
         return ToolOutput::error_typed_with(&typed, warning);
     }
     if let Some(typed) = error.downcast_ref::<ToolError>() {
@@ -1259,12 +1263,14 @@ pub(crate) fn error_output(relay: &Relay, name: &str, tab: Option<i64>, error: &
         if typed.tool.is_none() {
             typed.tool = Some(name.to_string());
         }
+        relay.note_error_code(&typed.code);
         return if human.trim() == typed.message.trim() { ToolOutput::error_typed(&typed) } else { ToolOutput::error_typed_with(&typed, human) };
     }
     let mut typed = ToolError::classify(&human).tool(name);
     if let Some(tab) = tab {
         typed = typed.tab(tab);
     }
+    relay.note_error_code(&typed.code);
     ToolOutput::error_typed_with(&typed, human)
 }
 
@@ -1278,7 +1284,7 @@ fn is_abort_error(error: &anyhow::Error) -> bool {
 
 /// Ensures every plain tool error carries the parseable `{"error":{...}}` envelope while leaving handoff and
 /// demonstrate outcome JSON (non-continued outcomes are structured results, not failures) untouched.
-fn normalize_tool_output(name: &str, tab: Option<i64>, output: ToolOutput) -> ToolOutput {
+fn normalize_tool_output(relay: &Relay, name: &str, tab: Option<i64>, output: ToolOutput) -> ToolOutput {
     if !output.is_error || output.has_error_envelope() {
         return output;
     }
@@ -1300,6 +1306,7 @@ fn normalize_tool_output(name: &str, tab: Option<i64>, output: ToolOutput) -> To
     if let Some(tab) = tab {
         typed = typed.tab(tab);
     }
+    relay.note_error_code(&typed.code);
     ToolOutput::error_typed_with(&typed, text)
 }
 

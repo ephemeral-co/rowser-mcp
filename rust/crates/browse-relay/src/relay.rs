@@ -239,6 +239,9 @@ pub struct Tab {
     /// A recent allowlist stop for this tab (`Page.stopLoading`), with its user-facing warning and when it was set:
     /// lets a `Page.navigate` that aborted because of the stop report the allowlist refusal instead of ERR_ABORTED.
     pub allowlist_stop: Option<(String, Instant)>,
+    /// The last main-frame Document response seen for the tab (metadata only), to explain an aborted navigation
+    /// (a download, or a 204/205 no-content answer) when the network events were available.
+    pub last_document: Option<DocumentResponse>,
     /// The one protocol-agnostic TabDriver tools get for this attachment.
     pub driver: Option<Arc<dyn browse_core::TabDriver>>,
     /// Backend-specific transport state (Chrome extension debugger vs. direct driver).
@@ -291,6 +294,34 @@ impl Tab {
     pub fn touch(&mut self) {
         self.last_used = Instant::now();
         self.last_used_at = browse_core::time::now_iso();
+    }
+}
+
+/// Metadata of the last main-frame Document response for a tab (never its body, headers beyond
+/// Content-Disposition, or page text).
+#[derive(Debug, Clone)]
+pub struct DocumentResponse {
+    pub url: String,
+    pub status: i64,
+    pub mime: String,
+    pub content_disposition: Option<String>,
+    pub at: Instant,
+}
+
+impl DocumentResponse {
+    /// How long a Document response may explain a later navigation abort.
+    pub const RELEVANT: Duration = Duration::from_secs(15);
+
+    /// Whether this response was a download rather than a page (what `Page.navigate`'s `isDownload` says when
+    /// Chromium reports it; the network headers say it even on older versions).
+    pub fn is_download(&self) -> bool {
+        self.content_disposition.as_deref().is_some_and(|value| value.trim_start().to_ascii_lowercase().starts_with("attachment"))
+            || self.mime.eq_ignore_ascii_case("application/octet-stream")
+    }
+
+    /// 204/205: the server answered with no content, so the abort is by design, not an infrastructure failure.
+    pub fn no_content(&self) -> bool {
+        matches!(self.status, 204 | 205)
     }
 }
 
@@ -999,6 +1030,13 @@ pub struct Relay {
     /// Fresh attaches holding a slot right now, and fresh attaches waiting for one (metadata-only status).
     pub attaching: AtomicUsize,
     pub queued: AtomicUsize,
+    /// The whole attach's budget (queue + Page.enable + retry + the rest of the setup), in ms
+    /// (OPENCODE_BROWSER_ATTACH_DEADLINE_MS; atomic so tests can shorten it).
+    pub attach_deadline_ms: AtomicU64,
+    /// Recent `Page.enable` latencies in ms (a bounded ring), for the metadata-only p50 in status.
+    pub page_enable_ms: Mutex<VecDeque<u64>>,
+    /// The code of the last structured tool error (metadata only; never its message).
+    pub last_error_code: Mutex<Option<String>>,
 }
 
 pub struct RelayConfig {
@@ -1046,6 +1084,19 @@ fn attach_queue_timeout() -> Duration {
         .and_then(|raw| raw.trim().parse::<u64>().ok())
         .map(|value| value.clamp(1_000, 60_000))
         .unwrap_or(20_000);
+    Duration::from_millis(ms)
+}
+
+/// The whole attach's budget (OPENCODE_BROWSER_ATTACH_DEADLINE_MS), clamped to 5..=180 s. The default is coherent
+/// with the phases it covers: the queue wait, a fresh `Page.enable` worst case, its retry, and a few seconds for
+/// the remaining setup commands. Every phase is clamped to what is left, so an attach can never run past it.
+fn attach_deadline(fresh: Duration) -> Duration {
+    let coherent = attach_queue_timeout() + fresh + crate::tabs::FRESH_ENABLE_RETRY_DELAY + crate::tabs::FRESH_ENABLE_RETRY_TIMEOUT + Duration::from_secs(5);
+    let ms = std::env::var("OPENCODE_BROWSER_ATTACH_DEADLINE_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(|value| value.clamp(5_000, 180_000))
+        .unwrap_or(coherent.as_millis() as u64);
     Duration::from_millis(ms)
 }
 
@@ -1122,17 +1173,66 @@ impl Relay {
             attach_queue_timeout_ms: AtomicU64::new(attach_queue_timeout().as_millis() as u64),
             attaching: AtomicUsize::new(0),
             queued: AtomicUsize::new(0),
+            attach_deadline_ms: AtomicU64::new(attach_deadline(crate::tabs::fresh_enable_timeout()).as_millis() as u64),
+            page_enable_ms: Mutex::new(VecDeque::new()),
+            last_error_code: Mutex::new(None),
         }))
     }
 
-    /// Metadata-only admission-control counters for `status.resources`: never page content or secrets.
+    /// Metadata-only admission-control and health counters for `status.resources`: never page content or secrets.
+    /// Fields that have no data yet are `null` (unknown), never a made-up zero.
     pub fn attach_resources(&self) -> Value {
+        let st = self.st();
+        let pending: usize = st.links.iter().map(|link| link.pending_count()).sum();
+        let unresponsive = st.links.iter().any(|link| link.unresponsive());
+        let crashed = st.tabs.values().filter(|tab| tab.crashed).count();
+        let tabs = st.tabs.len();
+        drop(st);
         json!({
             "attaching": self.attaching.load(Ordering::SeqCst),
             "queued": self.queued.load(Ordering::SeqCst),
-            "tabs": self.st().tabs.len(),
+            "tabs": tabs,
             "maxAttachConcurrency": self.attach_max,
+            "pendingCommands": pending,
+            "pageEnableP50Ms": self.page_enable_p50(),
+            "unresponsive": unresponsive,
+            "crashed": crashed,
+            "lastErrorCode": self.last_error_code.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(),
         })
+    }
+
+    /// Records one `Page.enable` round trip (metadata only) and keeps the ring bounded.
+    pub(crate) fn note_page_enable(&self, elapsed: Duration) {
+        let mut samples = self.page_enable_ms.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if samples.len() >= 32 {
+            samples.pop_front();
+        }
+        samples.push_back(elapsed.as_millis() as u64);
+    }
+
+    /// The median of the recent `Page.enable` latencies, or None when none were measured.
+    pub fn page_enable_p50(&self) -> Option<u64> {
+        let samples = self.page_enable_ms.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if samples.is_empty() {
+            return None;
+        }
+        let mut sorted: Vec<u64> = samples.iter().copied().collect();
+        sorted.sort_unstable();
+        let middle = sorted.len() / 2;
+        Some(if sorted.len().is_multiple_of(2) { (sorted[middle - 1] + sorted[middle]) / 2 } else { sorted[middle] })
+    }
+
+    /// Remembers the last structured tool error code (`status.resources.lastErrorCode`): metadata only.
+    pub(crate) fn note_error_code(&self, code: &str) {
+        *self.last_error_code.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(code.to_string());
+    }
+
+    /// The last main-frame Document response for `tab`, when it is recent and matches `url` (metadata only).
+    pub(crate) fn recent_document(&self, tab: i64, url: &str) -> Option<DocumentResponse> {
+        let st = self.st();
+        let document = st.tabs.get(&tab)?.last_document.as_ref()?;
+        let same = document.url.split('#').next() == url.split('#').next();
+        (same && document.at.elapsed() <= DocumentResponse::RELEVANT).then(|| document.clone())
     }
 
     /// Remembers the allowlist warning that made browse stop this tab's load, so a racing `Page.navigate` abort can
@@ -1238,6 +1338,7 @@ impl Relay {
         if let Some(session) = session {
             wire["sessionId"] = session.into();
         }
+        let started = Instant::now();
         let result = match timeout {
             Some(limit) => match tokio::time::timeout(limit, link.call("debugger.sendCommand", wire, None)).await {
                 Ok(result) => result,
@@ -1245,6 +1346,9 @@ impl Relay {
             },
             None => link.call("debugger.sendCommand", wire, None).await,
         };
+        if method == "Page.enable" {
+            self.note_page_enable(started.elapsed());
+        }
         match &result {
             // Behind another extension's popup Chrome can stop answering at all; say why rather than time out.
             Err(RpcError::Timeout(_)) if self.st().tabs.get(&tab).and_then(Tab::extension).is_some_and(|e| e.protected_ui) => {

@@ -473,6 +473,7 @@ impl Relay {
                     fresh_popup,
                     closing: false,
                     allowlist_stop: None,
+                    last_document: None,
                     driver: Some(guarded),
                     transport: TabTransport::Direct(DirectTab { entry: entry.clone(), raw_driver: raw, observer: None }),
                 },

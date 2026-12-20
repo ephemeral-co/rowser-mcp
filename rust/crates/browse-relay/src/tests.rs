@@ -160,6 +160,8 @@ struct TargetAnswers {
     enable_hang: usize,
     /// How long each `Page.enable` takes to answer (a slow renderer start).
     enable_delay_ms: u64,
+    /// Answer `Page.navigate` with an ERR_ABORTED errorText (as Chrome does for a 204 or a cancelled load).
+    navigate_abort: bool,
     /// Prefix for synthetic targetIds (defaults to "T").
     target_prefix: Option<String>,
 }
@@ -283,6 +285,7 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
                         let _ = replies.send(json!({ "id": id, "error": format!("{}https://blocked.example/page", crate::relay::NAVIGATE_DETACHED) }));
                         continue;
                     }
+                    "Page.navigate" if urls.lock().unwrap().navigate_abort => json!({ "errorText": "net::ERR_ABORTED" }),
                     // Chrome behind another extension's popup, never answering.
                     "Hang.method" => continue,
                     "Protected.method" => {
@@ -965,6 +968,8 @@ async fn version_reports_every_relay_as_managed() {
     let (_, version) = http(handle.port(), "GET", "/version", None, None).await;
     assert_eq!(version["managed"], true);
     assert!(crate::protocol::is_browse_version(&version), "{version}");
+    assert!(version["resources"]["maxAttachConcurrency"].is_u64(), "metadata-only health reaches /version: {version}");
+    assert_eq!(version["resources"]["pageEnableP50Ms"], Value::Null, "nothing measured yet: unknown, not zero");
     handle.stop();
     let _ = std::fs::remove_dir_all(&paths.data);
 }
@@ -2546,14 +2551,14 @@ async fn fresh_attaches_share_a_global_admission_limit_and_queue() {
     assert_eq!(relay.attach_max, 4, "the default global attach limit");
     let mut held = Vec::new();
     for _ in 0..relay.attach_max {
-        held.push(relay.acquire_attach_slot(None).await.unwrap());
+        held.push(relay.acquire_attach_slot(None, None).await.unwrap());
     }
     assert_eq!(relay.attaching.load(Ordering::SeqCst), relay.attach_max);
 
     relay.attach_queue_timeout_ms.store(5_000, Ordering::SeqCst);
     let waiting = {
         let relay = relay.clone();
-        tokio::spawn(async move { relay.acquire_attach_slot(None).await.map(|_slot| ()) })
+        tokio::spawn(async move { relay.acquire_attach_slot(None, None).await.map(|_slot| ()) })
     };
     eventually("the fifth attach to queue", || relay.queued.load(Ordering::SeqCst) == 1).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2574,10 +2579,10 @@ async fn a_queued_attach_times_out_with_a_retryable_structured_error() {
     let relay = h.handle.relay.clone();
     let mut held = Vec::new();
     for _ in 0..relay.attach_max {
-        held.push(relay.acquire_attach_slot(None).await.unwrap());
+        held.push(relay.acquire_attach_slot(None, None).await.unwrap());
     }
     relay.attach_queue_timeout_ms.store(100, Ordering::SeqCst);
-    let error = match relay.acquire_attach_slot(Some(42)).await {
+    let error = match relay.acquire_attach_slot(Some(42), None).await {
         Ok(_) => panic!("expected the queued attach to time out"),
         Err(error) => error,
     };
@@ -2602,7 +2607,7 @@ async fn a_slow_first_page_enable_is_retried_and_succeeds() {
     let tab = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
     let before = seen.cdp("Page.enable").len();
     urls.lock().unwrap().enable_hang = 1;
-    relay.enable_page(tab, Duration::from_millis(100), true).await.unwrap();
+    relay.enable_page(tab, crate::tabs::AttachDeadline::new(Duration::from_secs(5)), Duration::from_millis(100), true).await.unwrap();
     assert_eq!(seen.cdp("Page.enable").len(), before + 2, "the hung probe was retried exactly once");
 }
 
@@ -2615,7 +2620,7 @@ async fn a_page_enable_that_never_answers_is_a_retryable_attach_timeout() {
     let tab = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
     urls.lock().unwrap().enable_hang = 10;
     let started = std::time::Instant::now();
-    let error = relay.enable_page(tab, Duration::from_millis(50), true).await.unwrap_err();
+    let error = relay.enable_page(tab, crate::tabs::AttachDeadline::new(Duration::from_secs(5)), Duration::from_millis(50), true).await.unwrap_err();
     let typed = error.downcast_ref::<browse_core::ToolError>().expect("a typed tool error");
     assert_eq!(typed.code, "TAB_ATTACH_TIMEOUT");
     assert!(typed.retryable && typed.retry_after_ms.is_some());
@@ -2624,7 +2629,8 @@ async fn a_page_enable_that_never_answers_is_a_retryable_attach_timeout() {
     assert!(started.elapsed() >= Duration::from_millis(1_500), "the retry waited its delay");
 }
 
-/// P0-2: `status` exposes admission counters as metadata only, with the success contract intact.
+/// P0-2/P1-3: `status` exposes admission and health counters as metadata only (null, never a fake number,
+/// when nothing was measured yet), with the success contract intact.
 #[tokio::test]
 async fn status_reports_metadata_only_attach_resources() {
     let h = harness().await;
@@ -2637,7 +2643,22 @@ async fn status_reports_metadata_only_attach_resources() {
     assert_eq!(resources["queued"], json!(0));
     assert_eq!(resources["maxAttachConcurrency"], json!(relay.attach_max));
     assert!(resources["tabs"].is_u64());
+    assert_eq!(resources["pendingCommands"], json!(0));
+    assert_eq!(resources["unresponsive"], json!(false));
+    assert_eq!(resources["crashed"], json!(0));
+    assert_eq!(resources["pageEnableP50Ms"], Value::Null, "no measurement yet: unknown, not zero");
+    assert_eq!(resources["lastErrorCode"], Value::Null, "no tool error yet: unknown, not a made-up code");
     assert!(output.structured_content.is_some(), "the success output schema is intact");
+
+    // A measured Page.enable round trip and a failed tool call fill the metadata-only fields.
+    relay.note_page_enable(Duration::from_millis(30));
+    relay.note_page_enable(Duration::from_millis(10));
+    relay.note_page_enable(Duration::from_millis(20));
+    let failed = tool(&relay, "tabs", json!({ "action": "bogus" })).await;
+    assert!(failed.is_error);
+    let value: Value = serde_json::from_str(&tool_text(&tool(&relay, "status", json!({})).await)).unwrap();
+    assert_eq!(value["resources"]["pageEnableP50Ms"], json!(20), "the median of the recent samples");
+    assert_eq!(value["resources"]["lastErrorCode"], json!("INVALID_ARGS"), "metadata only, never the message");
 }
 
 /// P0-5: a tool error's first line is a parseable envelope with a stable code, and the human message is kept.
@@ -2762,4 +2783,95 @@ async fn a_failed_or_cancelled_create_leaves_no_orphan_tab() {
     eventually("the cancelled tab to be removed", || seen.commands("tabs.remove").iter().any(|c| c["params"]["tabId"] == 650)).await;
     eventually("the cancelled attach to release its slot", || relay.attaching.load(Ordering::SeqCst) == 0).await;
     assert!(!relay.st().tabs.contains_key(&650));
+}
+
+// --- P1 (F18): crash recovery, overall attach deadline, health metadata and abort causes ---
+
+/// P1-1: a crashed tab is marked in the tab list and status, every call fails with a crash-specific error that
+/// classifies as TAB_CRASHED (hint: open a new tab), and a successful reload clears the mark.
+#[tokio::test]
+async fn a_crashed_tab_is_explicit_and_a_reload_recovers_it() {
+    let (h, _seen, events) = connected("profile-crash", 700).await;
+    let relay = h.handle.relay.clone();
+    let tab = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let cdp = h.handle.browser().cdp(tab).await.unwrap();
+    events.send(json!({ "method": "debugger.event", "params": { "tabId": tab, "method": "Target.targetCrashed", "params": {} } })).unwrap();
+    eventually("the tab to be marked crashed", || relay.st().tabs.get(&tab).is_some_and(|t| t.crashed)).await;
+    assert!(relay.tab_summaries().iter().any(|t| t["tab"] == json!(tab) && t["crashed"] == json!(true)), "the tab list says it crashed");
+    let listed: Value = serde_json::from_str(&tool_text(&tool(&relay, "tabs", json!({ "action": "list" })).await)).unwrap();
+    assert!(listed["tabs"].as_array().unwrap().iter().any(|t| t["tab"] == json!(tab) && t["crashed"] == json!(true)), "{listed}");
+    assert_eq!(relay.attach_resources()["crashed"], json!(1));
+
+    let error = cdp.send("Runtime.evaluate", json!({}), None).await.unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("Target crashed"), "{text}");
+    let typed = browse_core::ToolError::classify(&text);
+    assert_eq!(typed.code, "TAB_CRASHED");
+    assert!(typed.next_action.to_ascii_lowercase().contains("new tab"), "{}", typed.next_action);
+
+    cdp.send("Page.reload", json!({}), None).await.unwrap();
+    eventually("the reload to clear the crash", || relay.st().tabs.get(&tab).is_some_and(|t| !t.crashed)).await;
+    assert_eq!(relay.attach_resources()["crashed"], json!(0));
+    cdp.send("Runtime.evaluate", json!({}), None).await.unwrap();
+    let closed = tool(&relay, "tabs", json!({ "action": "close", "tab": tab })).await;
+    assert!(!closed.is_error, "{}", tool_text(&closed));
+    eventually("the crashed tab to close", || !relay.st().tabs.contains_key(&tab)).await;
+}
+
+/// P1-3: the whole attach (queue + Page.enable + retry) is bounded by one deadline, with a typed error.
+#[tokio::test]
+async fn an_attach_never_runs_past_its_overall_deadline() {
+    use std::sync::atomic::Ordering;
+    let urls = TargetUrls::default();
+    let (h, _seen, _events) = connected_with_urls("profile-attach-deadline", 710, urls.clone()).await;
+    let relay = h.handle.relay.clone();
+    relay.attach_deadline_ms.store(300, Ordering::SeqCst);
+    urls.lock().unwrap().enable_hang = usize::MAX;
+    let started = std::time::Instant::now();
+    let error = relay.create_tab(None, &TabOptions::default(), None, None).await.unwrap_err();
+    let elapsed = started.elapsed();
+    let typed = error.downcast_ref::<browse_core::ToolError>().expect("a typed tool error");
+    assert_eq!(typed.code, "TAB_ATTACH_TIMEOUT");
+    assert_eq!(typed.details.as_ref().unwrap()["deadline_ms"], json!(300));
+    assert!(elapsed < Duration::from_secs(2), "the attach stopped at its deadline, took {elapsed:?}");
+}
+
+/// P1-6/P1-2: an aborted navigate is explained by the Document response when the network events were available:
+/// 204 is no-content, not an infrastructure error, and an attachment is a download.
+#[tokio::test]
+async fn an_aborted_navigate_is_explained_by_the_document_response() {
+    let urls = TargetUrls::default();
+    let (h, _seen, events) = connected_with_urls("profile-document-response", 720, urls.clone()).await;
+    let relay = h.handle.relay.clone();
+    let tab = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let cdp = h.handle.browser().cdp(tab).await.unwrap();
+    let document = |url: &str, status: i64, headers: Value| {
+        json!({ "method": "debugger.event", "params": { "tabId": tab, "method": "Network.responseReceived", "params": {
+            "type": "Document", "frameId": format!("T{tab}"),
+            "response": { "url": url, "status": status, "mimeType": "text/html", "headers": headers }
+        } } })
+    };
+    events.send(document("https://example.test/empty", 204, json!({}))).unwrap();
+    eventually("the 204 document response", || relay.st().tabs.get(&tab).and_then(|t| t.last_document.as_ref()).is_some_and(|d| d.status == 204)).await;
+    urls.lock().unwrap().navigate_abort = true;
+    match cdp.send("Page.navigate", json!({ "url": "https://example.test/empty" }), None).await.unwrap_err() {
+        CdpError::Navigation(navigation) => {
+            assert_eq!(navigation.http_status, Some(204));
+            assert!(!navigation.is_download);
+        }
+        other => panic!("expected a typed navigation error, got {other:?}"),
+    }
+
+    events.send(document("https://example.test/file", 200, json!({ "Content-Disposition": "attachment; filename=report.pdf" }))).unwrap();
+    eventually("the attachment document response", || {
+        relay.st().tabs.get(&tab).and_then(|t| t.last_document.as_ref()).is_some_and(|d| d.url.ends_with("/file"))
+    })
+    .await;
+    match cdp.send("Page.navigate", json!({ "url": "https://example.test/file" }), None).await.unwrap_err() {
+        CdpError::Navigation(navigation) => {
+            assert!(navigation.is_download);
+            assert_eq!(navigation.http_status, None);
+        }
+        other => panic!("expected a typed navigation error, got {other:?}"),
+    }
 }

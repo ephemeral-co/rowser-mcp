@@ -77,6 +77,7 @@ impl Relay {
             opener: entry.opener,
             last_used: Some(entry.last_used_at.clone()),
             busy: st.tab_busy(tab),
+            crashed: entry.crashed,
             handoff: st.handoff_for_tab(tab).map(crate::relay::Handoff::info),
             options,
         })

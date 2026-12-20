@@ -61,6 +61,18 @@ impl Timeouts {
             wedged_after: Duration::from_secs(60),
         }
     }
+
+    /// The declared timeout policy for one CDP method: awaiting a page promise gets the long budget, everything
+    /// else the debugger default. One place for the defaults, so callers never hardcode their own.
+    pub fn cdp(&self, method: &str, awaits_promise: bool) -> Duration {
+        if awaits_promise && matches!(method, "Runtime.evaluate" | "Runtime.callFunctionOn") { self.await_promise } else { self.debugger }
+    }
+
+    /// The declared retry policy: a method is retried once on timeout only when it is idempotent and has no
+    /// half-done navigation behind it. `Page.navigate` is never here: a timeout may mean it already started.
+    pub fn retryable(method: &str) -> bool {
+        matches!(method, "Page.enable" | "Target.getTargetInfo" | "Target.setAutoAttach" | "Emulation.setFocusEmulationEnabled" | "Status.getVersion")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,6 +221,11 @@ impl Link {
         self.unresponsive.load(Ordering::SeqCst)
     }
 
+    /// Commands sent to this browser and still waiting for an answer (metadata only).
+    pub fn pending_count(&self) -> usize {
+        self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len()
+    }
+
     pub fn is_ready(&self) -> bool {
         self.ready.load(Ordering::SeqCst)
     }
@@ -318,9 +335,8 @@ impl Link {
         let cdp = params.get("method").and_then(Value::as_str);
         let awaits = matches!(cdp, Some("Runtime.evaluate" | "Runtime.callFunctionOn")) && params["params"]["awaitPromise"] == true;
         match method {
-            _ if method == "debugger.sendCommand" && awaits => self.timeouts.await_promise,
             "ping" => self.timeouts.ping,
-            "debugger.sendCommand" => self.timeouts.debugger,
+            "debugger.sendCommand" => self.timeouts.cdp(cdp.unwrap_or(""), awaits),
             _ => self.timeouts.command,
         }
     }
@@ -532,5 +548,21 @@ mod tests {
         assert_eq!(net_quiet_answer(&json!({ "armed": "yes" })), None);
         let quiet = net_quiet_answer(&json!({ "armed": true, "quiet": true, "inflight": 0, "sinceLastMs": 121.6 })).unwrap();
         assert_eq!(quiet, NetQuiet { quiet: true, inflight: 0, since_last: Duration::from_millis(121) });
+    }
+
+    /// P1-5: one declared policy for method timeouts and retries: only idempotent, side-effect-free methods retry,
+    /// and awaiting a page promise gets its own budget.
+    #[test]
+    fn the_timeout_and_retry_policy_is_declared_in_one_place() {
+        for method in ["Page.enable", "Target.getTargetInfo", "Status.getVersion"] {
+            assert!(Timeouts::retryable(method), "{method} is safe to retry");
+        }
+        for method in ["Page.navigate", "Page.reload", "Runtime.evaluate", "Target.createTarget"] {
+            assert!(!Timeouts::retryable(method), "{method} must never be retried blindly");
+        }
+        let timeouts = Timeouts::from_env();
+        assert_eq!(timeouts.cdp("Page.enable", false), timeouts.debugger);
+        assert_eq!(timeouts.cdp("Runtime.evaluate", true), timeouts.await_promise);
+        assert_eq!(timeouts.cdp("Runtime.evaluate", false), timeouts.debugger, "only an awaited promise gets the long budget");
     }
 }

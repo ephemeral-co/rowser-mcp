@@ -217,6 +217,16 @@ fn aborted_error(safe: &str, tab: browse_core::TabId, nav_err: &browse_core::Nav
             .tab(tab)
             .details(json!({ "net_error": nav_err.detail, "is_download": nav_err.is_download, "allowlist": true }));
     }
+    if let Some(status) = nav_err.http_status.filter(|status| matches!(status, 204 | 205)) {
+        return ToolError::new(
+            "NAV_NO_CONTENT",
+            format!("Navigation to {safe} was aborted ({}) because the server answered with no content (HTTP {status})", nav_err.detail),
+        )
+        .next_action("There is no page to show at this URL: use another one. The tab stays on the page it had.")
+        .layer("page")
+        .tab(tab)
+        .details(json!({ "net_error": nav_err.detail, "http_status": status, "is_download": false }));
+    }
     if nav_err.is_download {
         return ToolError::new(
             "NAV_ABORTED_DOWNLOAD",
@@ -623,6 +633,7 @@ mod tests {
             detail: detail.into(),
             is_download,
             allowlist: allowlist.map(str::to_string),
+            http_status: None,
         };
         let safe = safe_url("https://example.test/path?token=CANARY-SECRET");
         assert_eq!(safe, "https://example.test/path");
@@ -637,7 +648,10 @@ mod tests {
         assert_eq!(allowlist.message, "Domain allowlist: stopped");
         let cancelled = aborted_error(&safe, 7, &nav("net::ERR_ABORTED", false, None), false);
         assert_eq!((cancelled.code.as_str(), cancelled.retryable), ("NAV_ABORTED_PAGE_CANCELLED", false));
-        for error in [download, superseded, allowlist, cancelled] {
+        let no_content = aborted_error(&safe, 7, &NavigationError { http_status: Some(204), ..nav("net::ERR_ABORTED", false, None) }, false);
+        assert_eq!((no_content.code.as_str(), no_content.retryable), ("NAV_NO_CONTENT", false));
+        assert_eq!(no_content.details.as_ref().unwrap()["http_status"], json!(204));
+        for error in [download, superseded, allowlist, cancelled, no_content] {
             assert!(!error.message.contains("CANARY-SECRET"), "{}", error.message);
         }
     }

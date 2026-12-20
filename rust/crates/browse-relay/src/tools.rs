@@ -708,12 +708,17 @@ impl Tool for StatusTool {
                     "nextStep": { "description": "What to do when no browser is connected, or null" },
                     "resources": {
                         "type": "object",
-                        "description": "Metadata-only attach admission counters: attaching, queued, tabs, maxAttachConcurrency",
+                        "description": "Metadata-only attach admission and health counters: attaching, queued, tabs, maxAttachConcurrency, pendingCommands, pageEnableP50Ms (null until measured), unresponsive, crashed, lastErrorCode (null until a tool error)",
                         "properties": {
                             "attaching": { "type": "integer" },
                             "queued": { "type": "integer" },
                             "tabs": { "type": "integer" },
-                            "maxAttachConcurrency": { "type": "integer" }
+                            "maxAttachConcurrency": { "type": "integer" },
+                            "pendingCommands": { "type": "integer" },
+                            "pageEnableP50Ms": { "anyOf": [{ "type": "integer" }, { "type": "null" }] },
+                            "unresponsive": { "type": "boolean" },
+                            "crashed": { "type": "integer" },
+                            "lastErrorCode": { "anyOf": [{ "type": "string" }, { "type": "null" }] }
                         }
                     },
                     "tabs": { "type": "array" }

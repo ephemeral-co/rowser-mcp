@@ -762,7 +762,7 @@ impl TabDriver for CdpTabDriver {
                 NavigationErrorKind::Failed
             };
             let is_download = result.get("isDownload").and_then(Value::as_bool).unwrap_or(false);
-            return Err(DriverError::Navigation(NavigationError { kind, detail: error.to_string(), is_download, allowlist: None }));
+            return Err(DriverError::Navigation(NavigationError { kind, detail: error.to_string(), is_download, allowlist: None, http_status: None }));
         }
         Ok(result["loaderId"].as_str().filter(|s| !s.is_empty()).map(NavigationId::from))
     }
@@ -1355,6 +1355,17 @@ mod tests {
         fn events(&self) -> broadcast::Receiver<CdpEvent> {
             self.events.subscribe()
         }
+    }
+
+    /// P1-6: `ERR_HTTP_RESPONSE_CODE_FAILURE` is not a navigation error: Chrome commits its error page and the
+    /// agent can read it, so navigate succeeds and hands the page over.
+    #[tokio::test]
+    async fn an_http_error_page_is_not_a_navigation_error() {
+        let events = broadcast::channel(16).0;
+        let driver =
+            CdpTabDriver::new(Arc::new(NavigateCdp { events, answer: json!({ "errorText": "net::ERR_HTTP_RESPONSE_CODE_FAILURE", "loaderId": "L1" }) }));
+        let navigation = driver.navigate("https://example.test/missing", None).await.unwrap();
+        assert_eq!(navigation.map(|id| id.to_string()), Some("L1".into()));
     }
 
     /// P0-3: an ERR_ABORTED navigation carries `isDownload` from Chrome; an absent field means false.

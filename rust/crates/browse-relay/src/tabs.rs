@@ -13,7 +13,7 @@ use tokio::sync::{OwnedSemaphorePermit, broadcast};
 
 use crate::domain;
 use crate::drivers::DirectPlacement;
-use crate::link::{Link, RpcError};
+use crate::link::{Link, RpcError, Timeouts};
 use crate::observe::{rules, url_allowed};
 use crate::protocol::short_url;
 use crate::protocol::{CAPABILITY_TAB_PAGES, CAPABILITY_TAB_RELEASE, CAPABILITY_TAB_WINDOWS};
@@ -26,8 +26,8 @@ const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
 /// overall limit (25 s + 1.5 s retry delay + 2 s retry = 28.5 s < 30 s). Overridable with
 /// OPENCODE_BROWSER_ATTACH_TIMEOUT_MS, clamped to 5-60 s.
 const FRESH_ENABLE_TIMEOUT: Duration = Duration::from_secs(25);
-const FRESH_ENABLE_RETRY_DELAY: Duration = Duration::from_millis(1_500);
-const FRESH_ENABLE_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const FRESH_ENABLE_RETRY_DELAY: Duration = Duration::from_millis(1_500);
+pub(crate) const FRESH_ENABLE_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
 const INVENTORY_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long an allowlist stop stays eligible to explain a racing Page.navigate abort.
 pub(crate) const ALLOWLIST_STOP_WINDOW: Duration = Duration::from_secs(2);
@@ -35,13 +35,49 @@ pub(crate) const ALLOWLIST_STOP_WINDOW: Duration = Duration::from_secs(2);
 pub(crate) const ALLOWLIST_STOP_GRACE: Duration = Duration::from_millis(100);
 
 /// A fresh tab's Page.enable timeout: default 25 s; OPENCODE_BROWSER_ATTACH_TIMEOUT_MS clamped to 5-60 s.
-fn fresh_enable_timeout() -> Duration {
+pub(crate) fn fresh_enable_timeout() -> Duration {
     let ms = std::env::var("OPENCODE_BROWSER_ATTACH_TIMEOUT_MS")
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
         .map(|value| value.clamp(5_000, 60_000))
         .unwrap_or(FRESH_ENABLE_TIMEOUT.as_millis() as u64);
     Duration::from_millis(ms)
+}
+
+/// One attach's overall budget (OPENCODE_BROWSER_ATTACH_DEADLINE_MS): the queue wait, `Page.enable` (and its
+/// retry) and the rest of the setup all draw from it, so no phase can leave an attach hanging past it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AttachDeadline {
+    at: Instant,
+    total: Duration,
+}
+
+impl AttachDeadline {
+    pub(crate) fn new(total: Duration) -> Self {
+        Self { at: Instant::now() + total, total }
+    }
+
+    /// What is left, or None once the budget is spent.
+    fn remaining(&self) -> Option<Duration> {
+        let left = self.at.saturating_duration_since(Instant::now());
+        (!left.is_zero()).then_some(left)
+    }
+
+    /// `wanted`, never past the budget.
+    fn clamp(&self, wanted: Duration) -> Option<Duration> {
+        self.remaining().map(|left| wanted.min(left))
+    }
+
+    /// The typed error for a phase that has no budget left.
+    fn expired(&self, tab: i64, phase: &str) -> anyhow::Error {
+        ToolError::new("TAB_ATTACH_TIMEOUT", format!("Attaching tab {tab} ran out of its overall attach budget ({}) during {phase}", self.total.as_millis()))
+            .retryable(1_500)
+            .next_action("Retry opening the tab once; if it fails again, open a new tab or lower attach parallelism.")
+            .layer("relay")
+            .tab(tab)
+            .details(json!({ "phase": phase, "deadline_ms": self.total.as_millis() as u64 }))
+            .into()
+    }
 }
 
 /// A held admission slot for a fresh attach: releases the permit and decrements the `attaching` counter on drop
@@ -242,7 +278,7 @@ impl Relay {
     /// Waits for a global fresh-attach slot, or fails with a retryable structured error when the queue deadline
     /// passes. `try_acquire` takes a free slot at once; otherwise the call waits in FIFO order for at most
     /// `attach_queue_timeout`.
-    pub(crate) async fn acquire_attach_slot(self: &Arc<Self>, tab: Option<i64>) -> anyhow::Result<AttachSlot> {
+    pub(crate) async fn acquire_attach_slot(self: &Arc<Self>, tab: Option<i64>, deadline: Option<AttachDeadline>) -> anyhow::Result<AttachSlot> {
         use std::sync::atomic::Ordering;
         if self.is_stopping() {
             let error = ToolError::new("BROWSER_SATURATED", "The relay is stopping, so a new tab can't be attached right now.")
@@ -261,7 +297,11 @@ impl Relay {
         }
         self.queued.fetch_add(1, Ordering::SeqCst);
         let queued = QueuedGuard { relay: self };
-        let timeout = Duration::from_millis(self.attach_queue_timeout_ms.load(Ordering::SeqCst));
+        let configured = Duration::from_millis(self.attach_queue_timeout_ms.load(Ordering::SeqCst));
+        let timeout = match deadline {
+            Some(deadline) => deadline.clamp(configured).unwrap_or_default(),
+            None => configured,
+        };
         let started = Instant::now();
         match tokio::time::timeout(timeout, self.attach_slots.clone().acquire_owned()).await {
             Ok(Ok(permit)) => {
@@ -314,14 +354,18 @@ impl Relay {
     }
 
     /// `Page.enable` for an attach: fresh tabs get the long renderer-start timeout (a52af0a) and one idempotent
-    /// retry after a short pause; a timeout after the retry is a typed `TAB_ATTACH_TIMEOUT`.
-    pub(crate) async fn enable_page(&self, tab: i64, timeout: Duration, fresh: bool) -> anyhow::Result<()> {
+    /// retry after a short pause; a timeout after the retry is a typed `TAB_ATTACH_TIMEOUT`. Every wait is clamped
+    /// to the attach's overall deadline, so this can never run past it.
+    pub(crate) async fn enable_page(&self, tab: i64, deadline: AttachDeadline, wanted: Duration, fresh: bool) -> anyhow::Result<()> {
+        let Some(timeout) = deadline.clamp(wanted) else { return Err(deadline.expired(tab, "Page.enable")) };
         match self.debugger(tab, None, "Page.enable", json!({}), Some(timeout)).await {
             Ok(_) => Ok(()),
-            Err(RpcError::Timeout(_)) if fresh => {
+            Err(RpcError::Timeout(_)) if fresh && Timeouts::retryable("Page.enable") => {
                 rlog!("attach.enable-retry", tabId = tab, timeoutMs = timeout.as_millis() as u64);
-                tokio::time::sleep(FRESH_ENABLE_RETRY_DELAY).await;
-                match self.debugger(tab, None, "Page.enable", json!({}), Some(FRESH_ENABLE_RETRY_TIMEOUT)).await {
+                let Some(delay) = deadline.clamp(FRESH_ENABLE_RETRY_DELAY) else { return Err(deadline.expired(tab, "Page.enable retry")) };
+                tokio::time::sleep(delay).await;
+                let Some(retry) = deadline.clamp(FRESH_ENABLE_RETRY_TIMEOUT) else { return Err(deadline.expired(tab, "Page.enable retry")) };
+                match self.debugger(tab, None, "Page.enable", json!({}), Some(retry)).await {
                     Ok(_) => {
                         rlog!("attach.enable-retried", tabId = tab);
                         Ok(())
@@ -338,9 +382,10 @@ impl Relay {
                         .details(json!({
                             "method": "Page.enable",
                             "timeout_ms": timeout.as_millis() as u64,
-                            "retry_delay_ms": FRESH_ENABLE_RETRY_DELAY.as_millis() as u64,
-                            "retry_timeout_ms": FRESH_ENABLE_RETRY_TIMEOUT.as_millis() as u64,
+                            "retry_delay_ms": delay.as_millis() as u64,
+                            "retry_timeout_ms": retry.as_millis() as u64,
                             "attempts": 2,
+                            "deadline_ms": deadline.total.as_millis() as u64,
                         }));
                         Err(error.into())
                     }
@@ -362,12 +407,14 @@ impl Relay {
         let is_reattached = matches!(attach.kind, AttachKind::Inventory { .. } | AttachKind::Reattach { .. });
         let is_fresh = matches!(attach.kind, AttachKind::Fresh { .. });
         let fresh_popup = matches!(attach.kind, AttachKind::Fresh { fresh_popup: true, .. } | AttachKind::Reattach { fresh_popup: true, .. });
-        let limit = Some(if matches!(attach.kind, AttachKind::Inventory { .. }) { INVENTORY_TIMEOUT } else { ATTACH_TIMEOUT });
+        // One budget for the whole attach: queue wait, Page.enable + retry, and every setup command below.
+        let deadline = AttachDeadline::new(Duration::from_millis(self.attach_deadline_ms.load(std::sync::atomic::Ordering::SeqCst)));
+        let step = |phase: &'static str, wanted: Duration| deadline.clamp(wanted).ok_or_else(|| deadline.expired(tab, phase));
         // Fresh attaches (agent tabs and popups) share the global admission semaphore; reattach, inventory and
         // user-lend are recovery paths and are never queued behind it.
         let _slot = match (slot, is_fresh) {
             (Some(slot), _) => Some(slot),
-            (None, true) => Some(self.acquire_attach_slot(Some(tab)).await?),
+            (None, true) => Some(self.acquire_attach_slot(Some(tab), Some(deadline)).await?),
             (None, false) => None,
         };
         let link = self.st().browser_tab(tab).map(|(link, _)| link).ok_or_else(|| anyhow!(crate::protocol::NOT_CONNECTED))?;
@@ -378,16 +425,27 @@ impl Relay {
             let params = if fresh_popup { json!({ "agent": true }) } else { json!({}) };
             self.ext_tab(tab, "debugger.attach", params).await?;
         }
-        let enable_timeout = match attach.kind {
+        let enable_wanted = match attach.kind {
             AttachKind::Inventory { .. } => INVENTORY_TIMEOUT,
             AttachKind::Fresh { .. } => fresh_enable_timeout(),
             _ => ATTACH_TIMEOUT,
         };
-        self.enable_page(tab, enable_timeout, is_fresh).await?;
-        if let Err(RpcError::Timeout(message)) = self.debugger(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": false }), limit).await {
+        self.enable_page(tab, deadline, enable_wanted, is_fresh).await?;
+        let limit = step("Emulation.setFocusEmulationEnabled", ATTACH_TIMEOUT)?;
+        if let Err(RpcError::Timeout(message)) = self.debugger(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": false }), Some(limit)).await
+        {
             bail!(message);
         }
-        let info = self.debugger(tab, None, "Target.getTargetInfo", json!({}), limit).await?;
+        let limit = step("Target.getTargetInfo", ATTACH_TIMEOUT)?;
+        let info = match self.debugger(tab, None, "Target.getTargetInfo", json!({}), Some(limit)).await {
+            // Idempotent and side-effect free: one retry on timeout is safe (never done for Page.navigate).
+            Err(RpcError::Timeout(_)) if Timeouts::retryable("Target.getTargetInfo") => {
+                rlog!("attach.retry", tabId = tab, method = "Target.getTargetInfo");
+                let limit = step("Target.getTargetInfo retry", ATTACH_TIMEOUT)?;
+                self.debugger(tab, None, "Target.getTargetInfo", json!({}), Some(limit)).await?
+            }
+            other => other?,
+        };
         let (target_id, _, url, title) = target_info(&info).context("Target.getTargetInfo did not return targetInfo")?;
         if let AttachKind::Reattach { expect_target: Some(expected), .. } = &attach.kind
             && expected != &target_id
@@ -412,7 +470,8 @@ impl Relay {
             owner = Owner::User;
             options = TabOptions::default();
         }
-        self.debugger(tab, None, "Target.setAutoAttach", json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }), limit).await?;
+        let limit = step("Target.setAutoAttach", ATTACH_TIMEOUT)?;
+        self.debugger(tab, None, "Target.setAutoAttach", json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }), Some(limit)).await?;
         let keep_open = options.keep_open;
         {
             let mut st = self.st();
@@ -457,6 +516,7 @@ impl Relay {
                     fresh_popup,
                     closing: false,
                     allowlist_stop: None,
+                    last_document: None,
                     driver,
                     transport: crate::relay::TabTransport::Extension(Box::new(crate::relay::ExtensionTab::new(events, cdp))),
                 },

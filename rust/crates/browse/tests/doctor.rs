@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 /// This build's relay, as `/version` answers it.
-const RELAY: &str = r#"{"version":"0.4.0","buildId":"ec24786","instanceId":"test-instance","startedAt":"2026-12-16T00:00:00.000Z","pid":4242,"managed":true,"shutdownProtocol":2,"runtime":"rust","extensionProtocol":{"min":3,"version":3},"pairing":"opencode-browser-pairing-v3"}"#;
+const RELAY: &str = r#"{"version":"0.4.0","buildId":"ec24786","instanceId":"test-instance","startedAt":"2026-12-16T00:00:00.000Z","pid":4242,"managed":true,"shutdownProtocol":2,"runtime":"rust","extensionProtocol":{"min":3,"version":3},"pairing":"opencode-browser-pairing-v3","resources":{"attaching":0,"queued":0,"tabs":2,"maxAttachConcurrency":4,"pendingCommands":0,"pageEnableP50Ms":18,"unresponsive":false,"crashed":0,"lastErrorCode":null}}"#;
 /// Another program's server on the port.
 const FOREIGN: &str = r#"{"version":"0.12.0","pid":75049,"activeExecutes":0}"#;
 
@@ -129,6 +129,8 @@ fn doctor_reports_the_relay_without_starting_or_stopping_one() {
     assert_eq!(value["relay"]["version"], "0.4.0");
     assert_eq!(value["relay"]["runtime"], "rust");
     assert_eq!(value["relay"]["extensionProtocol"]["version"], 3);
+    assert_eq!(value["relay"]["resources"]["tabs"], 2, "the relay metadata reaches doctor");
+    assert_eq!(value["relay"]["resources"]["pageEnableP50Ms"], 18);
     assert!(value["gates"].as_array().unwrap().iter().any(|gate| gate["id"] == "relay-running"), "{value}");
 
     let foreign = serve(Reply::Body(FOREIGN));
@@ -137,6 +139,7 @@ fn doctor_reports_the_relay_without_starting_or_stopping_one() {
     let value = json(&output);
     assert_eq!(value["ok"], false);
     assert_eq!(value["relay"]["state"], "foreign");
+    assert_eq!(value["relay"]["resources"], Value::Null, "a foreign server has no resources: unknown, never invented");
 
     let silent = serve(Reply::Silent);
     let output = doctor(&home, silent, &["--json"]).output().unwrap();

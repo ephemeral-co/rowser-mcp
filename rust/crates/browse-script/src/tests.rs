@@ -37,6 +37,7 @@ impl Browser for FakeBrowser {
             chosen: None,
             last_used: None,
             busy: false,
+            crashed: false,
             handoff: None,
             options: TabOptions::default(),
         }])

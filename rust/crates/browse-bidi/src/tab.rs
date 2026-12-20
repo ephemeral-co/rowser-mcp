@@ -798,7 +798,7 @@ fn navigation_error(message: &str) -> DriverError {
     } else {
         NavigationErrorKind::Failed
     };
-    DriverError::Navigation(NavigationError { kind, detail, is_download: false, allowlist: None })
+    DriverError::Navigation(NavigationError { kind, detail, is_download: false, allowlist: None, http_status: None })
 }
 
 #[async_trait]
@@ -864,6 +864,7 @@ impl TabDriver for BiDiTabDriver {
                 detail: "the response is a download".into(),
                 is_download: true,
                 allowlist: None,
+                http_status: None,
             }));
         }
         if fragment || seen_fragment || fragments.contains(&navigation) || navigation.is_empty() {

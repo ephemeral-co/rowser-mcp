@@ -731,6 +731,9 @@ pub struct TabInfo {
     pub last_used: Option<String>,
     #[serde(default)]
     pub busy: bool,
+    /// The tab's page crashed: its tab entry stays, but calls on it fail until a reload or a reattach recovers it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub crashed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<HandoffInfo>,
     #[serde(flatten)]
@@ -1104,7 +1107,7 @@ impl ToolError {
             ("TAB_LEASED", None, "Wait for the lease to expire or release it, then try again.")
         } else if lower.contains("read-only") || lower.contains("browse blocked") {
             ("TAB_READ_ONLY", None, "Use a tab that isn't read-only, or ask the user to perform the action.")
-        } else if lower.contains("target crashed") {
+        } else if lower.contains("crashed") {
             ("TAB_CRASHED", None, "Open a new tab at the URL you need; this tab is gone.")
         } else if lower.contains("stuck on a chrome error page") || lower.contains("cannot attach to this target") {
             ("TAB_UNATTACHABLE", None, "Close the tab and open a new one at the URL you need.")
@@ -1309,6 +1312,16 @@ mod tests {
         }
         for empty in [meta(&[]), meta(&[(generic, json!(""))]), meta(&[(legacy, json!(""))])] {
             assert_eq!(claimed_meta_session_id(&empty), None, "{empty}");
+        }
+    }
+
+    #[test]
+    fn a_crashed_tab_classifies_as_tab_crashed() {
+        for message in ["Target crashed: tab 5", "its tab crashed", "Renderer crashed while handling command"] {
+            let error = ToolError::classify(message);
+            assert_eq!(error.code, "TAB_CRASHED", "{message}");
+            assert!(!error.retryable, "the same tab won't come back: {message}");
+            assert!(error.next_action.to_ascii_lowercase().contains("new tab"), "{message}");
         }
     }
 
