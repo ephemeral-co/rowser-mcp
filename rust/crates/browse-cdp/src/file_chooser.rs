@@ -31,7 +31,7 @@ pub(crate) fn file_chooser_session_gone(error: &CdpError) -> bool {
                 .iter()
                 .any(|needle| message.contains(needle))
         }
-        CdpError::Timeout(_) => false,
+        CdpError::Timeout(_) | CdpError::Navigation(_) => false,
     }
 }
 

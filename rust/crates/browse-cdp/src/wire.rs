@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use browse_core::{CloseReason, DriverError, NetQuiet, NetQuietDisarm};
+use browse_core::{CloseReason, DriverError, NavigationError, NetQuiet, NetQuietDisarm};
 use serde_json::Value;
 use tokio::sync::broadcast;
 
@@ -21,6 +21,9 @@ pub enum CdpError {
     Disconnected,
     #[error("timed out after {0} ms")]
     Timeout(u64),
+    /// A typed navigation failure the transport itself classified (e.g. a relay allowlist stop racing an abort).
+    #[error("{0}")]
+    Navigation(NavigationError),
 }
 
 #[derive(Debug, Clone)]
@@ -169,6 +172,7 @@ pub(crate) fn map_cdp_error(error: CdpError) -> DriverError {
         CdpError::Disconnected => DriverError::Closed(CloseReason::BrowserDisconnected),
         CdpError::Timeout(ms) => DriverError::Timeout(std::time::Duration::from_millis(ms)),
         CdpError::Protocol(message) => classify_protocol_error(message),
+        CdpError::Navigation(navigation) => DriverError::Navigation(navigation),
     }
 }
 

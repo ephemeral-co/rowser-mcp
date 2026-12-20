@@ -1,7 +1,7 @@
 //! CDP event observation, domain allowlist enforcement, and protected extension-frame suppression.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use browse_cdp::CdpEvent;
 use browse_core::TabOptions;
@@ -178,11 +178,14 @@ impl Relay {
                 }
                 let Some(url) = params.get("url").and_then(Value::as_str) else { return };
                 if let domain::UrlDecision::Refused(reason) = domain::check_url(url, &rules, false) {
-                    self.debugger_best_effort(tab, None, "Page.stopLoading", json!({}));
                     let warning = format!(
                         "Domain allowlist: tab {tab} started to navigate to {}, but {reason}; browse stopped it. Ask the user before going elsewhere.",
                         short_url(url)
                     );
+                    // Recorded before stopping: the Page.navigate abort this causes can be handled before the stop
+                    // reaches the call, and then the call's ERR_ABORTED is explained by this refusal instead.
+                    self.note_allowlist_stop(tab, &warning);
+                    self.debugger_best_effort(tab, None, "Page.stopLoading", json!({}));
                     if self.stop_navigate_calls(tab, &warning) == 0
                         && let Some(entry) = self.st().tabs.get_mut(&tab)
                     {
@@ -216,6 +219,17 @@ impl Relay {
             self.document_checked(tab, url);
             return true;
         };
+        // Chrome's own error page for a failed load is not a document the agent navigated to: never refuse it as an
+        // allowlist violation (which would blank the tab as if it went off-list).
+        if browser_error_page(url) {
+            if let Some(entry) = self.st().tabs.get_mut(&tab) {
+                entry.add_warning(format!(
+                    "The navigation in tab {tab} failed and the browser is showing its own error page ({}). This is not an allowlist refusal; check the URL and the network, then retry.",
+                    short_url(url)
+                ));
+            }
+            return false;
+        }
         match domain::check_url(url, &rules, false) {
             domain::UrlDecision::Allowed { .. } => {
                 self.document_checked(tab, url);
@@ -250,6 +264,10 @@ impl Relay {
                 format!("Domain allowlist: tab {tab} went to {}, but {reason}; browse {action}. Ask the user before going elsewhere.", short_url(url));
             // A navigate call that led there ends now with this as its error, instead of reporting a load that didn't
             // happen (or waiting out its timeout).
+            if let Some(entry) = st.tabs.get_mut(&tab) {
+                // Kept for a racing Page.navigate abort that reaches the call before this stop does.
+                entry.allowlist_stop = Some((warning.clone(), Instant::now()));
+            }
             let stopped = !popup && st.stop_calls_with_ids(&navigating, tab, &warning) > 0;
             // A closed popup can't carry the news: its opener does.
             match opener {
@@ -319,6 +337,11 @@ impl Relay {
 /// The ids of the running `navigate` calls.
 fn navigate_calls(inflight: &std::sync::Mutex<std::collections::HashMap<u64, crate::relay::InFlight>>) -> Vec<u64> {
     inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().filter(|(_, call)| call.tool == "navigate").map(|(id, _)| *id).collect()
+}
+
+/// Chrome's own error page for a failed navigation: `chrome-error://...`, or the `null/` some frames report.
+fn browser_error_page(url: &str) -> bool {
+    url.starts_with("chrome-error://") || matches!(url, "null" | "null/")
 }
 
 /// The tab's allowlist rules, when it has one.

@@ -701,7 +701,25 @@ impl Tool for StatusTool {
             name: "status".into(),
             description: "Report the relay, the connected browsers (ids to pass as `browser` when opening a tab), pairing state and what to do when no browser is connected (`nextStep`), and the tabs you can use.".into(),
             input_schema: object(json!({}), &[]),
-            output_schema: Some(browse_core::output_schema(json!({ "connected": { "type": "boolean" }, "pairingState": { "type": "string" }, "nextStep": { "description": "What to do when no browser is connected, or null" }, "tabs": { "type": "array" } }), &["connected"])),
+            output_schema: Some(browse_core::output_schema(
+                json!({
+                    "connected": { "type": "boolean" },
+                    "pairingState": { "type": "string" },
+                    "nextStep": { "description": "What to do when no browser is connected, or null" },
+                    "resources": {
+                        "type": "object",
+                        "description": "Metadata-only attach admission counters: attaching, queued, tabs, maxAttachConcurrency",
+                        "properties": {
+                            "attaching": { "type": "integer" },
+                            "queued": { "type": "integer" },
+                            "tabs": { "type": "integer" },
+                            "maxAttachConcurrency": { "type": "integer" }
+                        }
+                    },
+                    "tabs": { "type": "array" }
+                }),
+                &["connected"],
+            )),
         }
     }
 
@@ -721,6 +739,7 @@ impl Tool for StatusTool {
                 "pid": std::process::id(),
             },
             "extension": extension,
+            "resources": relay.attach_resources(),
             "tabs": relay.tab_summaries(),
             "autoUpdate": relay.auto_update_status(),
         })))

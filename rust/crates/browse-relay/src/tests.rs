@@ -156,6 +156,10 @@ struct TargetAnswers {
     held: HashMap<i64, Arc<Notify>>,
     /// What `Page.enable` answers instead of succeeding, until the test clears it.
     refuse: Option<String>,
+    /// How many `Page.enable` commands to leave unanswered (a renderer that hasn't started yet).
+    enable_hang: usize,
+    /// How long each `Page.enable` takes to answer (a slow renderer start).
+    enable_delay_ms: u64,
     /// Prefix for synthetic targetIds (defaults to "T").
     target_prefix: Option<String>,
 }
@@ -248,7 +252,20 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
                         json!({ "targetInfo": { "targetId": format!("{prefix}{tab}"), "type": "page", "url": url, "title": "", "attached": true } })
                     }
                     "Page.enable" => {
-                        let refusal = urls.lock().unwrap().refuse.clone();
+                        let (refusal, hang, delay) = {
+                            let mut answers = urls.lock().unwrap();
+                            let hang = answers.enable_hang > 0;
+                            if hang {
+                                answers.enable_hang -= 1;
+                            }
+                            (answers.refuse.clone(), hang, answers.enable_delay_ms)
+                        };
+                        if hang {
+                            continue;
+                        }
+                        if delay > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                        }
                         if let Some(message) = refusal {
                             let _ = replies.send(json!({ "id": id, "error": message }));
                             continue;
@@ -1868,6 +1885,14 @@ fn tool_text(output: &browse_core::ToolOutput) -> String {
     output.content.iter().filter_map(|c| if let browse_core::Content::Text { text } = c { Some(text.as_str()) } else { None }).collect::<Vec<_>>().join(" ")
 }
 
+/// The human part of a tool error: the text after the structured `{"error":...}` envelope line.
+fn human_text(text: &str) -> String {
+    match text.split_once('\n') {
+        Some((first, rest)) if first.trim_start().starts_with("{\"error\":") => rest.to_string(),
+        _ => text.to_string(),
+    }
+}
+
 #[tokio::test]
 async fn a_chosen_id_is_get_or_create_and_listed_with_the_callers_id() {
     let (h, seen, _events) = connected("profile-chosen", 300).await;
@@ -2507,4 +2532,234 @@ async fn duplicate_session_headers_are_first_wins_and_never_logged() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     let log = std::fs::read_to_string(h.paths.relay_log()).unwrap_or_default();
     assert!(!log.contains(FIRST) && !log.contains(SECOND), "a duplicate session value reached the relay log: {log}");
+}
+
+// --- P0 (F18): attach admission, Page.enable resilience, allowlist × abort race and the error envelope ---
+
+/// P0-2: fresh attaches share one global semaphore (default 4); a fifth waits in the queue and only starts when a
+/// slot is freed, and every counter comes back to zero afterwards.
+#[tokio::test]
+async fn fresh_attaches_share_a_global_admission_limit_and_queue() {
+    use std::sync::atomic::Ordering;
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    assert_eq!(relay.attach_max, 4, "the default global attach limit");
+    let mut held = Vec::new();
+    for _ in 0..relay.attach_max {
+        held.push(relay.acquire_attach_slot(None).await.unwrap());
+    }
+    assert_eq!(relay.attaching.load(Ordering::SeqCst), relay.attach_max);
+
+    relay.attach_queue_timeout_ms.store(5_000, Ordering::SeqCst);
+    let waiting = {
+        let relay = relay.clone();
+        tokio::spawn(async move { relay.acquire_attach_slot(None).await.map(|_slot| ()) })
+    };
+    eventually("the fifth attach to queue", || relay.queued.load(Ordering::SeqCst) == 1).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!waiting.is_finished(), "a fifth attach waits instead of exceeding the limit");
+    assert_eq!(relay.attaching.load(Ordering::SeqCst), relay.attach_max, "never more than the limit");
+    drop(held.pop());
+    waiting.await.unwrap().unwrap();
+    assert_eq!(relay.queued.load(Ordering::SeqCst), 0, "the queue counter is released");
+    drop(held);
+    eventually("every slot to be released", || relay.attaching.load(Ordering::SeqCst) == 0).await;
+}
+
+/// P0-2: a queued attach that never gets a slot fails with a retryable, structured error (metadata only).
+#[tokio::test]
+async fn a_queued_attach_times_out_with_a_retryable_structured_error() {
+    use std::sync::atomic::Ordering;
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    let mut held = Vec::new();
+    for _ in 0..relay.attach_max {
+        held.push(relay.acquire_attach_slot(None).await.unwrap());
+    }
+    relay.attach_queue_timeout_ms.store(100, Ordering::SeqCst);
+    let error = match relay.acquire_attach_slot(Some(42)).await {
+        Ok(_) => panic!("expected the queued attach to time out"),
+        Err(error) => error,
+    };
+    let typed = error.downcast_ref::<browse_core::ToolError>().expect("a typed tool error");
+    assert_eq!(typed.code, "TAB_ATTACH_QUEUED_TIMEOUT");
+    assert!(typed.retryable && typed.retry_after_ms.is_some());
+    assert!(typed.next_action.to_ascii_lowercase().contains("retry"));
+    assert_eq!(typed.tab, Some(42));
+    let details = typed.details.as_ref().expect("metadata details");
+    assert_eq!(details["max_concurrency"], json!(relay.attach_max));
+    assert_eq!(relay.queued.load(Ordering::SeqCst), 0, "the queue counter is released");
+    drop(held);
+    eventually("every slot to be released", || relay.attaching.load(Ordering::SeqCst) == 0).await;
+}
+
+/// P0-1: a Page.enable that doesn't answer in time is retried once (idempotent) and the attach succeeds.
+#[tokio::test]
+async fn a_slow_first_page_enable_is_retried_and_succeeds() {
+    let urls = TargetUrls::default();
+    let (h, seen, _events) = connected_with_urls("profile-enable-retry", 600, urls.clone()).await;
+    let relay = h.handle.relay.clone();
+    let tab = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let before = seen.cdp("Page.enable").len();
+    urls.lock().unwrap().enable_hang = 1;
+    relay.enable_page(tab, Duration::from_millis(100), true).await.unwrap();
+    assert_eq!(seen.cdp("Page.enable").len(), before + 2, "the hung probe was retried exactly once");
+}
+
+/// P0-1: after the retry also times out, the attach fails with a typed, retryable TAB_ATTACH_TIMEOUT.
+#[tokio::test]
+async fn a_page_enable_that_never_answers_is_a_retryable_attach_timeout() {
+    let urls = TargetUrls::default();
+    let (h, _seen, _events) = connected_with_urls("profile-enable-timeout", 601, urls.clone()).await;
+    let relay = h.handle.relay.clone();
+    let tab = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    urls.lock().unwrap().enable_hang = 10;
+    let started = std::time::Instant::now();
+    let error = relay.enable_page(tab, Duration::from_millis(50), true).await.unwrap_err();
+    let typed = error.downcast_ref::<browse_core::ToolError>().expect("a typed tool error");
+    assert_eq!(typed.code, "TAB_ATTACH_TIMEOUT");
+    assert!(typed.retryable && typed.retry_after_ms.is_some());
+    assert!(typed.next_action.to_ascii_lowercase().contains("retry"));
+    assert_eq!(typed.tab, Some(tab));
+    assert!(started.elapsed() >= Duration::from_millis(1_500), "the retry waited its delay");
+}
+
+/// P0-2: `status` exposes admission counters as metadata only, with the success contract intact.
+#[tokio::test]
+async fn status_reports_metadata_only_attach_resources() {
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    let output = tool(&relay, "status", json!({})).await;
+    assert!(!output.is_error, "{}", tool_text(&output));
+    let value: Value = serde_json::from_str(&tool_text(&output)).unwrap();
+    let resources = &value["resources"];
+    assert_eq!(resources["attaching"], json!(0));
+    assert_eq!(resources["queued"], json!(0));
+    assert_eq!(resources["maxAttachConcurrency"], json!(relay.attach_max));
+    assert!(resources["tabs"].is_u64());
+    assert!(output.structured_content.is_some(), "the success output schema is intact");
+}
+
+/// P0-5: a tool error's first line is a parseable envelope with a stable code, and the human message is kept.
+#[tokio::test]
+async fn tool_errors_start_with_a_parseable_envelope_and_keep_the_human_message() {
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    let output = tool(&relay, "tabs", json!({ "action": "bogus" })).await;
+    assert!(output.is_error);
+    let text = tool_text(&output);
+    let mut lines = text.lines();
+    let envelope: Value = serde_json::from_str(lines.next().expect("a first line")).expect("the first line is JSON");
+    let error = &envelope["error"];
+    assert_eq!(error["code"], json!("INVALID_ARGS"));
+    assert_eq!(error["retryable"], json!(false));
+    assert!(error["next_action"].as_str().is_some_and(|action| !action.is_empty()));
+    assert_eq!(error["tool"], json!("tabs"));
+    assert!(text.contains("Unknown action"), "the human message is still there: {text}");
+    assert!(output.structured_content.is_none(), "errors never carry structuredContent");
+}
+
+/// P0-4: when a Page.navigate abort races an allowlist stop, the call reports the allowlist refusal, not
+/// ERR_ABORTED, and the stop is consumed once.
+#[tokio::test]
+async fn an_aborted_navigate_reports_a_racing_allowlist_stop() {
+    let (h, _seen, _events) = connected("profile-allowlist-race", 603).await;
+    let relay = h.handle.relay.clone();
+    let tab = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let warning = format!(
+        "Domain allowlist: tab {tab} started to navigate to https://evil.test/, but it is not in the allowed origins; browse stopped it. Ask the user before going elsewhere."
+    );
+    relay.note_allowlist_stop(tab, &warning);
+    let error: anyhow::Error =
+        browse_core::ToolError::new("NAV_ABORTED_PAGE_CANCELLED", "Navigation to https://evil.test/ was aborted (net::ERR_ABORTED): the page cancelled it")
+            .into();
+    let output = crate::serve::error_output(&relay, "navigate", Some(tab), &error);
+    assert!(output.is_error);
+    let text = tool_text(&output);
+    let envelope: Value = serde_json::from_str(text.lines().next().unwrap()).expect("the first line is JSON");
+    assert_eq!(envelope["error"]["code"], json!("NAV_ALLOWLIST_REFUSED"));
+    assert_eq!(envelope["error"]["tab"], json!(tab));
+    assert!(relay.take_allowlist_stop(tab, Duration::from_secs(1)).is_none(), "the stop is consumed once");
+}
+
+/// P0-4: Chrome's own error page is a failed navigation, not an allowlist violation: never blank the tab for it.
+#[tokio::test]
+async fn a_chrome_error_page_is_not_an_allowlist_violation() {
+    let (h, seen, events) = connected("profile-chrome-error", 604).await;
+    let relay = h.handle.relay.clone();
+    let options = TabOptions { allowed_origins: Some(vec!["example.com".into()]), ..TabOptions::default() };
+    let tab = h.handle.browser().open_tab(None, &options).await.unwrap().tab;
+    events
+        .send(json!({ "method": "debugger.event", "params": { "tabId": tab, "method": "Page.frameNavigated", "params": { "frame": { "id": format!("T{tab}"), "url": "chrome-error://chromewebdata/" } } } }))
+        .unwrap();
+    eventually("the failed-load warning", || relay.st().tabs.get(&tab).is_some_and(|t| t.warnings.iter().any(|w| w.contains("not an allowlist refusal"))))
+        .await;
+    assert!(
+        seen.cdp("Page.navigate").iter().all(|c| c["params"]["params"]["url"] != "about:blank"),
+        "a chrome error page must not be treated as an off-list navigation"
+    );
+}
+
+/// P0-2: 10 concurrent creates never have more than the global limit of Page.enable attaches in flight, and they
+/// all end with their own tab (no orphans).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_creates_never_exceed_the_attach_limit() {
+    use std::sync::atomic::Ordering;
+    let urls = TargetUrls::default();
+    let (h, _seen, _events) = connected_with_urls("profile-attach-wave", 630, urls.clone()).await;
+    let relay = h.handle.relay.clone();
+    urls.lock().unwrap().enable_delay_ms = 40;
+    let tasks: Vec<_> = (0..10)
+        .map(|_| {
+            let relay = relay.clone();
+            tokio::spawn(async move { relay.create_tab(None, &TabOptions::default(), None, None).await })
+        })
+        .collect();
+    let mut peak = 0usize;
+    for task in &tasks {
+        while !task.is_finished() {
+            peak = peak.max(relay.attaching.load(Ordering::SeqCst));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+    assert!(peak <= relay.attach_max, "peak {peak} exceeds the limit {}", relay.attach_max);
+    assert!(peak >= 2, "the wave did run in parallel: peak {peak}");
+    assert_eq!(relay.st().tabs.len(), 10, "every create kept exactly its own tab");
+    assert_eq!(relay.attaching.load(Ordering::SeqCst), 0);
+    assert_eq!(relay.queued.load(Ordering::SeqCst), 0);
+}
+
+/// P0-2: a create that fails during attach, and one cancelled while queued/attaching, remove their tab and release
+/// their slot: no orphans and no leaked admission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_or_cancelled_create_leaves_no_orphan_tab() {
+    use std::sync::atomic::Ordering;
+    // Failure: Page.enable refuses after the tab exists.
+    let urls = TargetUrls::default();
+    let (h, seen, _events) = connected_with_urls("profile-orphan-fail", 640, urls.clone()).await;
+    let relay = h.handle.relay.clone();
+    urls.lock().unwrap().refuse = Some("Page.enable exploded".into());
+    let error = relay.create_tab(None, &TabOptions::default(), None, None).await.unwrap_err();
+    assert!(error.to_string().contains("Page.enable exploded"), "{error}");
+    eventually("the failed tab to be removed", || seen.commands("tabs.remove").iter().any(|c| c["params"]["tabId"] == 640)).await;
+    assert!(!relay.st().tabs.contains_key(&640));
+    assert_eq!(relay.attaching.load(Ordering::SeqCst), 0, "the failed attach released its slot");
+
+    // Cancellation: the attach hangs, and the dropped task still removes the tab and releases its slot.
+    let urls = TargetUrls::default();
+    let (h, seen, _events) = connected_with_urls("profile-orphan-cancel", 650, urls.clone()).await;
+    let relay = h.handle.relay.clone();
+    urls.lock().unwrap().enable_hang = usize::MAX;
+    let task = {
+        let relay = relay.clone();
+        tokio::spawn(async move { relay.create_tab(None, &TabOptions::default(), None, None).await })
+    };
+    eventually("the hanging attach", || relay.attaching.load(Ordering::SeqCst) == 1).await;
+    task.abort();
+    eventually("the cancelled tab to be removed", || seen.commands("tabs.remove").iter().any(|c| c["params"]["tabId"] == 650)).await;
+    eventually("the cancelled attach to release its slot", || relay.attaching.load(Ordering::SeqCst) == 0).await;
+    assert!(!relay.st().tabs.contains_key(&650));
 }

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use browse_core::{Tool, ToolContext, ToolOutput, ToolSpec};
+use browse_core::{Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
 use serde_json::{Value, json};
 
 /// Default whole-call budget, matching the page tools' action timeout (tools.rs).
@@ -39,11 +39,18 @@ impl Tool for VaultTotpTool {
         let limit = Duration::from_millis(ms.max(ACTION_TIMEOUT_MS) + 10_000);
         match tokio::time::timeout(limit, crate::secret::vault_totp(ctx, args)).await {
             Ok(Ok(output)) => Ok(output),
-            Ok(Err(error)) => Ok(ToolOutput::error(error.to_string())),
-            Err(_) => Ok(ToolOutput::error(format!(
-                "vault_totp did not finish within {} s: the browser stopped answering (the relay or extension may be restarting). Try again; if it keeps happening, check the tab",
-                limit.as_secs()
-            ))),
+            Ok(Err(error)) => Ok(ToolOutput::from_anyhow(&error)),
+            Err(_) => {
+                let message = format!(
+                    "vault_totp did not finish within {} s: the browser stopped answering (the relay or extension may be restarting). Try again; if it keeps happening, check the tab",
+                    limit.as_secs()
+                );
+                let error = ToolError::new("TOOL_TIMEOUT", message)
+                    .retryable(2_000)
+                    .next_action("Wait a moment and retry; if it keeps happening, check the tab and browser.")
+                    .layer("page");
+                Ok(ToolOutput::error_typed(&error))
+            }
         }
     }
 }

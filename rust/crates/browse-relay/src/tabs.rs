@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
-use browse_core::{TabOptions, TabState, TargetId};
+use browse_core::{TabOptions, TabState, TargetId, ToolError};
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
+use tokio::sync::{OwnedSemaphorePermit, broadcast};
 
 use crate::domain;
 use crate::drivers::DirectPlacement;
@@ -21,7 +21,68 @@ use crate::relay::{KnownOwner, Owner, Relay, Tab};
 use crate::rlog;
 
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
+/// The first command to a new background tab: some browsers (Edge especially) start its renderer only when it is
+/// shown or after a delay of 9-20 s, and the command waits for it. Long enough for that, still inside navigate's
+/// overall limit (25 s + 1.5 s retry delay + 2 s retry = 28.5 s < 30 s). Overridable with
+/// OPENCODE_BROWSER_ATTACH_TIMEOUT_MS, clamped to 5-60 s.
+const FRESH_ENABLE_TIMEOUT: Duration = Duration::from_secs(25);
+const FRESH_ENABLE_RETRY_DELAY: Duration = Duration::from_millis(1_500);
+const FRESH_ENABLE_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
 const INVENTORY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long an allowlist stop stays eligible to explain a racing Page.navigate abort.
+pub(crate) const ALLOWLIST_STOP_WINDOW: Duration = Duration::from_secs(2);
+/// How long an aborted navigate waits for the allowlist stop that may have caused it to be recorded.
+pub(crate) const ALLOWLIST_STOP_GRACE: Duration = Duration::from_millis(100);
+
+/// A fresh tab's Page.enable timeout: default 25 s; OPENCODE_BROWSER_ATTACH_TIMEOUT_MS clamped to 5-60 s.
+fn fresh_enable_timeout() -> Duration {
+    let ms = std::env::var("OPENCODE_BROWSER_ATTACH_TIMEOUT_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(|value| value.clamp(5_000, 60_000))
+        .unwrap_or(FRESH_ENABLE_TIMEOUT.as_millis() as u64);
+    Duration::from_millis(ms)
+}
+
+/// A held admission slot for a fresh attach: releases the permit and decrements the `attaching` counter on drop
+/// (including task cancellation).
+pub(crate) struct AttachSlot {
+    relay: Arc<Relay>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for AttachSlot {
+    fn drop(&mut self) {
+        self.relay.attaching.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Decrements the `queued` counter when a waiting attach leaves the queue (acquired, timed out or cancelled).
+struct QueuedGuard<'a> {
+    relay: &'a Relay,
+}
+
+impl Drop for QueuedGuard<'_> {
+    fn drop(&mut self) {
+        self.relay.queued.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Removes a just-created tab if its setup is cancelled or fails before the caller takes ownership.
+struct CreatedTabGuard<'a> {
+    relay: &'a Arc<Relay>,
+    tab: i64,
+    keep: bool,
+}
+
+impl Drop for CreatedTabGuard<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            self.relay.ext_best_effort(self.tab, "tabs.remove", json!({}));
+            self.relay.remove_tab(self.tab, Release { gone: true, ..Release::default() }, "attach-failed");
+        }
+    }
+}
 /// Events a slow subscriber may fall behind by before it skips ahead (RecvError::Lagged). Each holds its CDP params
 /// (a screencast frame is a few hundred KB), so this bounds what one stalled reader keeps alive.
 const EVENT_BUFFER: usize = 256;
@@ -178,13 +239,137 @@ impl Drop for Closing<'_> {
 }
 
 impl Relay {
+    /// Waits for a global fresh-attach slot, or fails with a retryable structured error when the queue deadline
+    /// passes. `try_acquire` takes a free slot at once; otherwise the call waits in FIFO order for at most
+    /// `attach_queue_timeout`.
+    pub(crate) async fn acquire_attach_slot(self: &Arc<Self>, tab: Option<i64>) -> anyhow::Result<AttachSlot> {
+        use std::sync::atomic::Ordering;
+        if self.is_stopping() {
+            let error = ToolError::new("BROWSER_SATURATED", "The relay is stopping, so a new tab can't be attached right now.")
+                .retryable(2_000)
+                .next_action("Wait for the relay to restart, then try again.")
+                .layer("relay");
+            let error = match tab {
+                Some(tab) => error.tab(tab),
+                None => error,
+            };
+            return Err(error.into());
+        }
+        if let Ok(permit) = self.attach_slots.clone().try_acquire_owned() {
+            self.attaching.fetch_add(1, Ordering::SeqCst);
+            return Ok(AttachSlot { relay: self.clone(), _permit: permit });
+        }
+        self.queued.fetch_add(1, Ordering::SeqCst);
+        let queued = QueuedGuard { relay: self };
+        let timeout = Duration::from_millis(self.attach_queue_timeout_ms.load(Ordering::SeqCst));
+        let started = Instant::now();
+        match tokio::time::timeout(timeout, self.attach_slots.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => {
+                drop(queued);
+                self.attaching.fetch_add(1, Ordering::SeqCst);
+                Ok(AttachSlot { relay: self.clone(), _permit: permit })
+            }
+            Ok(Err(_)) => {
+                drop(queued);
+                let error = ToolError::new("BROWSER_SATURATED", "The attach queue closed before a slot became free.")
+                    .retryable(2_000)
+                    .next_action("Wait a moment and retry tabs new/navigate.")
+                    .layer("relay");
+                let error = match tab {
+                    Some(tab) => error.tab(tab),
+                    None => error,
+                };
+                Err(error.into())
+            }
+            Err(_) => {
+                drop(queued);
+                let details = json!({
+                    "attaching": self.attaching.load(Ordering::SeqCst),
+                    "queued": self.queued.load(Ordering::SeqCst),
+                    "max_concurrency": self.attach_max,
+                    "waited_ms": started.elapsed().as_millis() as u64,
+                });
+                let message = match tab {
+                    Some(tab) => {
+                        format!("Tab {tab} waited {} ms for an attach slot (max {} concurrent attaches) and timed out", timeout.as_millis(), self.attach_max)
+                    }
+                    None => format!(
+                        "Opening a tab waited {} ms for an attach slot (max {} concurrent attaches) and timed out",
+                        timeout.as_millis(),
+                        self.attach_max
+                    ),
+                };
+                let error = ToolError::new("TAB_ATTACH_QUEUED_TIMEOUT", message)
+                    .retryable(2_000)
+                    .next_action("Wait a moment and retry tabs new/navigate; if it keeps failing, lower parallelism or close idle tabs.")
+                    .layer("relay")
+                    .details(details);
+                let error = match tab {
+                    Some(tab) => error.tab(tab),
+                    None => error,
+                };
+                Err(error.into())
+            }
+        }
+    }
+
+    /// `Page.enable` for an attach: fresh tabs get the long renderer-start timeout (a52af0a) and one idempotent
+    /// retry after a short pause; a timeout after the retry is a typed `TAB_ATTACH_TIMEOUT`.
+    pub(crate) async fn enable_page(&self, tab: i64, timeout: Duration, fresh: bool) -> anyhow::Result<()> {
+        match self.debugger(tab, None, "Page.enable", json!({}), Some(timeout)).await {
+            Ok(_) => Ok(()),
+            Err(RpcError::Timeout(_)) if fresh => {
+                rlog!("attach.enable-retry", tabId = tab, timeoutMs = timeout.as_millis() as u64);
+                tokio::time::sleep(FRESH_ENABLE_RETRY_DELAY).await;
+                match self.debugger(tab, None, "Page.enable", json!({}), Some(FRESH_ENABLE_RETRY_TIMEOUT)).await {
+                    Ok(_) => {
+                        rlog!("attach.enable-retried", tabId = tab);
+                        Ok(())
+                    }
+                    Err(RpcError::Timeout(_)) => {
+                        let error = ToolError::new(
+                            "TAB_ATTACH_TIMEOUT",
+                            format!("Page.enable did not answer within {} ms on tab {tab}, even after one retry", timeout.as_millis()),
+                        )
+                        .retryable(1_500)
+                        .next_action("Retry opening the tab once; if it fails again, open a new tab or lower attach parallelism.")
+                        .layer("relay")
+                        .tab(tab)
+                        .details(json!({
+                            "method": "Page.enable",
+                            "timeout_ms": timeout.as_millis() as u64,
+                            "retry_delay_ms": FRESH_ENABLE_RETRY_DELAY.as_millis() as u64,
+                            "retry_timeout_ms": FRESH_ENABLE_RETRY_TIMEOUT.as_millis() as u64,
+                            "attempts": 2,
+                        }));
+                        Err(error.into())
+                    }
+                    Err(error) => Err(error.into()),
+                }
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Attaches the debugger (unless it already is), sets the tab up and publishes it.
     pub(crate) async fn setup_tab(self: &Arc<Self>, attach: Attach) -> anyhow::Result<i64> {
+        self.setup_tab_with(attach, None).await
+    }
+
+    async fn setup_tab_with(self: &Arc<Self>, attach: Attach, slot: Option<AttachSlot>) -> anyhow::Result<i64> {
         let tab = attach.tab;
         let already_attached = attach.already_attached;
         let is_reattached = matches!(attach.kind, AttachKind::Inventory { .. } | AttachKind::Reattach { .. });
+        let is_fresh = matches!(attach.kind, AttachKind::Fresh { .. });
         let fresh_popup = matches!(attach.kind, AttachKind::Fresh { fresh_popup: true, .. } | AttachKind::Reattach { fresh_popup: true, .. });
         let limit = Some(if matches!(attach.kind, AttachKind::Inventory { .. }) { INVENTORY_TIMEOUT } else { ATTACH_TIMEOUT });
+        // Fresh attaches (agent tabs and popups) share the global admission semaphore; reattach, inventory and
+        // user-lend are recovery paths and are never queued behind it.
+        let _slot = match (slot, is_fresh) {
+            (Some(slot), _) => Some(slot),
+            (None, true) => Some(self.acquire_attach_slot(Some(tab)).await?),
+            (None, false) => None,
+        };
         let link = self.st().browser_tab(tab).map(|(link, _)| link).ok_or_else(|| anyhow!(crate::protocol::NOT_CONNECTED))?;
         if matches!(attach.kind, AttachKind::Reattach { .. }) {
             self.announce_reattach(tab);
@@ -193,7 +378,12 @@ impl Relay {
             let params = if fresh_popup { json!({ "agent": true }) } else { json!({}) };
             self.ext_tab(tab, "debugger.attach", params).await?;
         }
-        self.debugger(tab, None, "Page.enable", json!({}), limit).await?;
+        let enable_timeout = match attach.kind {
+            AttachKind::Inventory { .. } => INVENTORY_TIMEOUT,
+            AttachKind::Fresh { .. } => fresh_enable_timeout(),
+            _ => ATTACH_TIMEOUT,
+        };
+        self.enable_page(tab, enable_timeout, is_fresh).await?;
         if let Err(RpcError::Timeout(message)) = self.debugger(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": false }), limit).await {
             bail!(message);
         }
@@ -266,6 +456,7 @@ impl Relay {
                     last_used_at: browse_core::time::now_iso(),
                     fresh_popup,
                     closing: false,
+                    allowlist_stop: None,
                     driver,
                     transport: crate::relay::TabTransport::Extension(Box::new(crate::relay::ExtensionTab::new(events, cdp))),
                 },
@@ -591,11 +782,12 @@ impl Relay {
         let created = self.ext_link(&link, "tabs.create", params).await?;
         let tab = created.get("tabId").and_then(Value::as_i64).context("tabs.create did not return a tabId")?;
         link.announced.lock().unwrap().insert(tab);
+        // From here until the tab is fully ready, any error, early return or cancellation drops this guard, which
+        // removes the browser tab and the relay entry: no orphan tabs behind a failed/cancelled create.
+        let mut guard = CreatedTabGuard { relay: self, tab, keep: false };
         let attach = Attach::fresh(tab, options.clone(), opener, chosen.map(str::to_string));
         if let Err(error) = self.setup_tab(attach).await {
             rlog!("create.attach-failed", tabId = tab, error = error.to_string());
-            self.ext_best_effort(tab, "tabs.remove", json!({}));
-            self.remove_tab(tab, Release { gone: true, ..Release::default() }, "attach-failed");
             return Err(error);
         }
         rlog!(
@@ -648,6 +840,7 @@ impl Relay {
                 }
             }
         }
+        guard.keep = true;
         Ok(tab)
     }
 

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::panic::Location;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ use browse_cdp::CdpEvent;
 use browse_core::{HandoffInfo, TabOptions, TabState, Tool};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Notify, broadcast, oneshot};
+use tokio::sync::{Notify, Semaphore, broadcast, oneshot};
 
 use crate::link::{Link, RpcError, Timeouts};
 use crate::paths::Paths;
@@ -236,6 +236,9 @@ pub struct Tab {
     pub fresh_popup: bool,
     /// browse is closing it (an agent asked): its going away is no news to the agent.
     pub closing: bool,
+    /// A recent allowlist stop for this tab (`Page.stopLoading`), with its user-facing warning and when it was set:
+    /// lets a `Page.navigate` that aborted because of the stop report the allowlist refusal instead of ERR_ABORTED.
+    pub allowlist_stop: Option<(String, Instant)>,
     /// The one protocol-agnostic TabDriver tools get for this attachment.
     pub driver: Option<Arc<dyn browse_core::TabDriver>>,
     /// Backend-specific transport state (Chrome extension debugger vs. direct driver).
@@ -986,6 +989,16 @@ pub struct Relay {
     pub(crate) auto_attached: Mutex<Option<Instant>>,
     /// Driver keys of recorded profiles whose WebDriver BiDi session another client holds.
     pub(crate) firefox_busy: Mutex<Vec<String>>,
+    /// Global admission control for fresh tab attaches (one Page.enable probe at a time per slot).
+    pub attach_slots: Arc<Semaphore>,
+    /// Configured maximum concurrent fresh attaches (env OPENCODE_BROWSER_MAX_ATTACH_CONCURRENCY, default 4).
+    pub attach_max: usize,
+    /// How long a fresh attach waits in the queue before returning a retryable structured error
+    /// (OPENCODE_BROWSER_ATTACH_QUEUE_TIMEOUT_MS; atomic so tests can shorten it).
+    pub attach_queue_timeout_ms: AtomicU64,
+    /// Fresh attaches holding a slot right now, and fresh attaches waiting for one (metadata-only status).
+    pub attaching: AtomicUsize,
+    pub queued: AtomicUsize,
 }
 
 pub struct RelayConfig {
@@ -1021,12 +1034,29 @@ fn env_ms(variable: &str, fallback: u64) -> Option<Duration> {
     (value > 0).then(|| Duration::from_millis(value))
 }
 
+/// Global fresh-attach concurrency (OPENCODE_BROWSER_MAX_ATTACH_CONCURRENCY): default 4, clamped to 1..=64.
+fn attach_concurrency() -> usize {
+    std::env::var("OPENCODE_BROWSER_MAX_ATTACH_CONCURRENCY").ok().and_then(|raw| raw.trim().parse::<usize>().ok()).map(|value| value.clamp(1, 64)).unwrap_or(4)
+}
+
+/// How long a fresh attach may wait for a slot (OPENCODE_BROWSER_ATTACH_QUEUE_TIMEOUT_MS): default 20 s, 1..=60 s.
+fn attach_queue_timeout() -> Duration {
+    let ms = std::env::var("OPENCODE_BROWSER_ATTACH_QUEUE_TIMEOUT_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(|value| value.clamp(1_000, 60_000))
+        .unwrap_or(20_000);
+    Duration::from_millis(ms)
+}
+
 impl Relay {
     pub fn new(config: RelayConfig) -> anyhow::Result<Arc<Self>> {
         crate::paths::ensure_private_dir(&config.paths.data)?;
         let token = crate::secrets::relay_token(&config.paths)?;
         let known = crate::paths::read_json(&config.paths.browsers()).unwrap_or_default();
         let file_roots = file_roots();
+        let attach_max = attach_concurrency();
+        let attach_slots = Arc::new(Semaphore::new(attach_max));
         Ok(Arc::new_cyclic(|me| Relay {
             me: me.clone(),
             paths: config.paths,
@@ -1087,7 +1117,38 @@ impl Relay {
             profile_names: config.profile_names,
             auto_attached: Mutex::new(None),
             firefox_busy: Mutex::new(Vec::new()),
+            attach_slots,
+            attach_max,
+            attach_queue_timeout_ms: AtomicU64::new(attach_queue_timeout().as_millis() as u64),
+            attaching: AtomicUsize::new(0),
+            queued: AtomicUsize::new(0),
         }))
+    }
+
+    /// Metadata-only admission-control counters for `status.resources`: never page content or secrets.
+    pub fn attach_resources(&self) -> Value {
+        json!({
+            "attaching": self.attaching.load(Ordering::SeqCst),
+            "queued": self.queued.load(Ordering::SeqCst),
+            "tabs": self.st().tabs.len(),
+            "maxAttachConcurrency": self.attach_max,
+        })
+    }
+
+    /// Remembers the allowlist warning that made browse stop this tab's load, so a racing `Page.navigate` abort can
+    /// report the allowlist refusal instead of a bare ERR_ABORTED.
+    pub(crate) fn note_allowlist_stop(&self, tab: i64, message: &str) {
+        if let Some(entry) = self.st().tabs.get_mut(&tab) {
+            entry.allowlist_stop = Some((message.to_string(), Instant::now()));
+        }
+    }
+
+    /// Takes a recent allowlist stop warning for `tab`, if one was recorded within `max_age`.
+    pub(crate) fn take_allowlist_stop(&self, tab: i64, max_age: Duration) -> Option<String> {
+        let mut st = self.st();
+        let entry = st.tabs.get_mut(&tab)?;
+        let (message, at) = entry.allowlist_stop.take()?;
+        (at.elapsed() <= max_age).then_some(message)
     }
 
     pub fn me(&self) -> Arc<Relay> {

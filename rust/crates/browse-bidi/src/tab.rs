@@ -798,7 +798,7 @@ fn navigation_error(message: &str) -> DriverError {
     } else {
         NavigationErrorKind::Failed
     };
-    DriverError::Navigation(NavigationError { kind, detail })
+    DriverError::Navigation(NavigationError { kind, detail, is_download: false, allowlist: None })
 }
 
 #[async_trait]
@@ -859,7 +859,12 @@ impl TabDriver for BiDiTabDriver {
             (state.fragment_navigations.contains(&navigation), state.download_navigations.contains(&navigation))
         };
         if seen_download || downloads.contains(&navigation) {
-            return Err(DriverError::Navigation(NavigationError { kind: NavigationErrorKind::Aborted, detail: "the response is a download".into() }));
+            return Err(DriverError::Navigation(NavigationError {
+                kind: NavigationErrorKind::Aborted,
+                detail: "the response is a download".into(),
+                is_download: true,
+                allowlist: None,
+            }));
         }
         if fragment || seen_fragment || fragments.contains(&navigation) || navigation.is_empty() {
             return Ok(None);

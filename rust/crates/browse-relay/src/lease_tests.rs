@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{connected, text, tool, tool_text};
+use super::{connected, human_text, text, tool, tool_text};
 use crate::relay::Leases;
 use crate::serve::SessionClaim;
 use crate::tools::{LEASE_WRITE_TOOLS, LeaseEnforce, lease_effective_owner, lease_enforce_from, lease_enforced, lease_write_refusal};
@@ -427,7 +427,7 @@ async fn lease_relay_session_is_the_owner_and_spoofing_is_refused() {
     let spoof = tool_session(&relay, "lease", json!({ "action": "acquire", "tab": tab_a, "owner": alpha }), Some(beta)).await;
     assert!(spoof.is_error, "{spoof:?}");
     let message = tool_text(&spoof);
-    assert_eq!(message, "owner must match the calling session");
+    assert_eq!(human_text(&message), "owner must match the calling session");
     assert!(!message.contains(alpha) && !message.contains(beta), "{message}");
 
     // Beta without an owner is simply held by alpha; alpha's explicit matching owner renews.
@@ -446,7 +446,7 @@ async fn lease_relay_session_is_the_owner_and_spoofing_is_refused() {
     let own = tool_session(&relay, "lease", json!({ "action": "acquire", "tab": tab_b }), Some(beta)).await;
     assert!(!own.is_error && lease_json(&own)["owner"] == beta, "{}", tool_text(&own));
     let spoofed_release = tool_session(&relay, "lease", json!({ "action": "release", "tab": tab_b, "owner": alpha }), Some(beta)).await;
-    assert!(spoofed_release.is_error && tool_text(&spoofed_release) == "owner must match the calling session", "{}", tool_text(&spoofed_release));
+    assert!(spoofed_release.is_error && human_text(&tool_text(&spoofed_release)) == "owner must match the calling session", "{}", tool_text(&spoofed_release));
     let status = lease_json(&tool_session(&relay, "lease", json!({ "action": "status", "tab": tab_b }), Some(alpha)).await);
     assert_eq!(status["owner"], beta, "status ignores the caller's session and shows the holder: {status}");
 
@@ -468,7 +468,7 @@ async fn lease_relay_session_is_the_owner_and_spoofing_is_refused() {
             json!({ "action": "release", "tab": tab_c, "owner": "worker-1" }),
         ] {
             let refused = tool_session(&relay, "lease", arguments, Some(invalid)).await;
-            assert!(refused.is_error && tool_text(&refused) == "invalid session header", "{invalid:?}: {}", tool_text(&refused));
+            assert!(refused.is_error && human_text(&tool_text(&refused)) == "invalid session header", "{invalid:?}: {}", tool_text(&refused));
         }
         let status = tool_session(&relay, "lease", json!({ "action": "status", "tab": tab_c }), Some(invalid)).await;
         assert!(!status.is_error, "status ignores an invalid claim: {}", tool_text(&status));
@@ -739,7 +739,7 @@ async fn lease_enforcement_gates_write_tools_at_dispatch() {
     assert!(spoof.is_error && message.contains("owner must match the calling session"), "{message}");
     assert!(!message.contains(alpha) && !message.contains(beta), "{message}");
     let invalid = enforced_tool(&relay, mode, "fill", json!({ "tab": tab }), Some("bad session")).await;
-    assert!(invalid.is_error && tool_text(&invalid) == "invalid session header", "{}", tool_text(&invalid));
+    assert!(invalid.is_error && human_text(&tool_text(&invalid)) == "invalid session header", "{}", tool_text(&invalid));
     assert_eq!((fill_calls.load(Ordering::SeqCst), secret_calls.load(Ordering::SeqCst)), (1, 1), "refusals never reach page work");
 
     // Read-only and bookkeeping tools are not gated, and write mode leaves `navigate` alone.

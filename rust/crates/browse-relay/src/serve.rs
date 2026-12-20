@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use browse_core::secrets::{SecretRegistry, SecretResolver};
-use browse_core::{Content, Tool, ToolCallRequest, ToolContext, ToolOutput};
+use browse_core::{Content, Tool, ToolCallRequest, ToolContext, ToolError, ToolOutput};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Body as _, Incoming};
@@ -961,7 +961,8 @@ pub async fn call_tool_with_session(
                 Some(rowser_vault::VaultAuditReason::InvalidRequest),
                 None,
             );
-            return Ok(ToolOutput::error(message));
+            let error = ToolError::new("INVALID_ARGS", message).next_action("Pass a numeric tab id or a chosen id from tabs list/new.").layer("relay");
+            return Ok(ToolOutput::error_typed(&error));
         }
     };
     // Opt-in lease enforcement (`OPENCODE_BROWSER_LEASE_ENFORCE`, default off): a gated write tool on a tab the
@@ -972,7 +973,14 @@ pub async fn call_tool_with_session(
         if let Some(message) = crate::tools::lease_call_refusal(relay, &request.name, tab_id, &session, explicit_owner) {
             rlog!("tool.error", tool = request.name.clone(), tabId = tab_id, ms = 0, error = "lease refused");
             emit_vault(Some(tab_id), rowser_vault::VaultAuditEvent::FillRefused, Some(rowser_vault::VaultAuditReason::CapabilityRefused), None);
-            return Ok(ToolOutput::error(message));
+            let malformed = message.contains("invalid session header") || message.contains("owner must match");
+            let (code, next_action) = if malformed {
+                ("INVALID_ARGS", "Pass a valid session header and an owner that matches it, then retry.")
+            } else {
+                ("TAB_LEASED", "Wait for the lease to expire or ask its holder to release it, then retry.")
+            };
+            let error = ToolError::new(code, message).next_action(next_action).tab(tab_id).layer("relay");
+            return Ok(ToolOutput::error_typed(&error));
         }
         // A human lease on the tab pauses the agent: every page-driving tool is refused here,
         // before the call is marked busy or any CDP command reaches the browser. The human's
@@ -980,7 +988,11 @@ pub async fn call_tool_with_session(
         if let Some(message) = crate::human_control::agent_pause_refusal(relay, &request.name, tab_id) {
             rlog!("tool.error", tool = request.name.clone(), tabId = tab_id, ms = 0, error = "paused for human");
             emit_vault(Some(tab_id), rowser_vault::VaultAuditEvent::FillRefused, Some(rowser_vault::VaultAuditReason::CapabilityRefused), None);
-            return Ok(ToolOutput::error(message));
+            let error = ToolError::new("TAB_HUMAN_CONTROL", message)
+                .next_action("Wait for the user to finish, or use handoff to ask them, then retry.")
+                .tab(tab_id)
+                .layer("relay");
+            return Ok(ToolOutput::error_typed(&error));
         }
     }
     if let Some(chosen) = &chosen {
@@ -1002,7 +1014,13 @@ pub async fn call_tool_with_session(
                 Some(rowser_vault::VaultAuditReason::CapabilityRefused),
                 None,
             );
-            return Ok(ToolOutput::error(format!("{chosen} is busy: another call is running in that tab. Wait for it to finish, then try again.")));
+            let message = format!("{chosen} is busy: another call is running in that tab. Wait for it to finish, then try again.");
+            let error = ToolError::new("TAB_BUSY", message)
+                .retryable(1_000)
+                .next_action("Wait for the call in that tab to finish, then try again.")
+                .tab(tab)
+                .layer("relay");
+            return Ok(ToolOutput::error_typed(&error));
         }
     }
     let tab = arguments.get("tab").and_then(Value::as_i64);
@@ -1063,15 +1081,43 @@ pub async fn call_tool_with_session(
     relay.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
     let ms = started.elapsed().as_millis() as u64;
     let mut output = match outcome {
-        Ok(Ok(output)) => output,
-        Ok(Err(error)) => ToolOutput::error(format!("{error:#}")),
+        Ok(Ok(output)) => normalize_tool_output(&name, tab, output),
+        Ok(Err(error)) => {
+            // A Page.navigate abort and an allowlist stop race each other: give the stop a moment to be recorded so
+            // the abort can be reported as the allowlist refusal it came from, instead of a bare ERR_ABORTED.
+            if tab.is_some() && is_abort_error(&error) {
+                tokio::time::sleep(crate::tabs::ALLOWLIST_STOP_GRACE).await;
+            }
+            error_output(relay, &name, tab, &error)
+        }
         Err(join) if join.is_cancelled() => {
             rlog!("tool.stopped", tool = name.clone(), tabId = tab, ms = ms, reason = stopped.clone());
-            ToolOutput::error(stopped.unwrap_or_else(|| "The call was stopped.".into()))
+            let message = stopped.unwrap_or_else(|| "The call was stopped.".into());
+            let code = if message.to_ascii_lowercase().contains("cancel") {
+                "CALL_CANCELLED"
+            } else if message.to_ascii_lowercase().contains("user took") {
+                "CALL_STOPPED_BY_USER"
+            } else {
+                "CALL_STOPPED"
+            };
+            let mut error = ToolError::new(code, message)
+                .next_action("Check the tab and ask the user if needed, then retry only if the work is still needed.")
+                .layer("relay");
+            if let Some(tab) = tab {
+                error = error.tab(tab);
+            }
+            ToolOutput::error_typed(&error)
         }
         Err(join) => {
             rlog!("tool.panicked", tool = name.clone(), tabId = tab, ms = ms, error = scrub_session(&join.to_string(), &logged_session));
-            ToolOutput::error(format!("The tool failed: {join}"))
+            let message = format!("The tool failed: {join}");
+            let mut error = ToolError::new("TOOL_INTERNAL_ERROR", message)
+                .next_action("Retry once; if it keeps happening, report the bug with the tool name and arguments.")
+                .layer("relay");
+            if let Some(tab) = tab {
+                error = error.tab(tab);
+            }
+            ToolOutput::error_typed(&error)
         }
     };
     // Every fill fact the call collected (empty for tools that fill nothing).
@@ -1186,6 +1232,75 @@ pub async fn call_tool_with_session(
     }
     add_warnings(&mut output, warnings);
     Ok(output)
+}
+
+/// Converts a tool's `anyhow::Error` into a structured MCP error output. A typed [`ToolError`] in the chain keeps
+/// its code and metadata; anything else is classified into a fallback envelope while preserving the human text.
+pub(crate) fn error_output(relay: &Relay, name: &str, tab: Option<i64>, error: &anyhow::Error) -> ToolOutput {
+    let human = format!("{error:#}");
+    // The allowlist stop that made the relay cancel this navigation is kept for a moment: when the CDP abort
+    // reached us first, this reports the refusal the agent actually hit instead of a generic ERR_ABORTED.
+    if let Some(tab_id) = tab
+        && is_abort_error(error)
+        && let Some(warning) = relay.take_allowlist_stop(tab_id, crate::tabs::ALLOWLIST_STOP_WINDOW)
+    {
+        let typed = ToolError::new("NAV_ALLOWLIST_REFUSED", warning.clone())
+            .next_action("Open a new tab with allowedOrigins that includes the destination, or ask the user before going elsewhere.")
+            .layer("relay")
+            .tab(tab_id)
+            .tool(name);
+        return ToolOutput::error_typed_with(&typed, warning);
+    }
+    if let Some(typed) = error.downcast_ref::<ToolError>() {
+        let mut typed = typed.clone();
+        if typed.tab.is_none() {
+            typed.tab = tab;
+        }
+        if typed.tool.is_none() {
+            typed.tool = Some(name.to_string());
+        }
+        return if human.trim() == typed.message.trim() { ToolOutput::error_typed(&typed) } else { ToolOutput::error_typed_with(&typed, human) };
+    }
+    let mut typed = ToolError::classify(&human).tool(name);
+    if let Some(tab) = tab {
+        typed = typed.tab(tab);
+    }
+    ToolOutput::error_typed_with(&typed, human)
+}
+
+/// Whether the error is a navigation that Chrome aborted (the shape an allowlist stop leaves behind).
+fn is_abort_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| match cause.downcast_ref::<browse_core::DriverError>() {
+        Some(browse_core::DriverError::Navigation(navigation)) => matches!(navigation.kind, browse_core::NavigationErrorKind::Aborted),
+        _ => cause.to_string().to_ascii_lowercase().contains("aborted"),
+    })
+}
+
+/// Ensures every plain tool error carries the parseable `{"error":{...}}` envelope while leaving handoff and
+/// demonstrate outcome JSON (non-continued outcomes are structured results, not failures) untouched.
+fn normalize_tool_output(name: &str, tab: Option<i64>, output: ToolOutput) -> ToolOutput {
+    if !output.is_error || output.has_error_envelope() {
+        return output;
+    }
+    let text: String = output
+        .content
+        .iter()
+        .filter_map(|content| match content {
+            Content::Text { text } => Some(text.as_str()),
+            Content::Image { .. } => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let outcome =
+        matches!(name, "handoff" | "demonstrate") && serde_json::from_str::<Value>(&text).ok().and_then(|value| value.get("outcome").cloned()).is_some();
+    if outcome {
+        return output;
+    }
+    let mut typed = ToolError::classify(&text).tool(name);
+    if let Some(tab) = tab {
+        typed = typed.tab(tab);
+    }
+    ToolOutput::error_typed_with(&typed, text)
 }
 
 /// A tool with an outputSchema returns its JSON object as structured content too: clients that read it (OpenCode's

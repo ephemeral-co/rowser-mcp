@@ -761,7 +761,8 @@ impl TabDriver for CdpTabDriver {
             } else {
                 NavigationErrorKind::Failed
             };
-            return Err(DriverError::Navigation(NavigationError { kind, detail: error.to_string() }));
+            let is_download = result.get("isDownload").and_then(Value::as_bool).unwrap_or(false);
+            return Err(DriverError::Navigation(NavigationError { kind, detail: error.to_string(), is_download, allowlist: None }));
         }
         Ok(result["loaderId"].as_str().filter(|s| !s.is_empty()).map(NavigationId::from))
     }
@@ -1335,5 +1336,45 @@ mod tests {
         let answer = NetQuiet { quiet: true, inflight: 0, since_last: quiet };
         let armed = CdpTabDriver::new(Arc::new(QuietCdp { events: broadcast::channel(16).0, answer: Some(answer) }));
         assert_eq!(armed.network_quiet(quiet, quiet, NetQuietDisarm::Never).await.unwrap(), answer);
+    }
+
+    /// A transport whose Page.navigate answers with a fixed result, as Chrome does for an aborted load.
+    struct NavigateCdp {
+        events: broadcast::Sender<CdpEvent>,
+        answer: Value,
+    }
+
+    #[async_trait]
+    impl Cdp for NavigateCdp {
+        async fn send(&self, method: &str, _: Value, _: Option<&str>) -> Result<Value, CdpError> {
+            match method {
+                "Page.navigate" => Ok(self.answer.clone()),
+                _ => Ok(json!({})),
+            }
+        }
+        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+            self.events.subscribe()
+        }
+    }
+
+    /// P0-3: an ERR_ABORTED navigation carries `isDownload` from Chrome; an absent field means false.
+    #[tokio::test]
+    async fn an_aborted_navigation_carries_is_download() {
+        let events = broadcast::channel(16).0;
+        for (answer, expected) in [
+            (json!({ "errorText": "net::ERR_ABORTED", "isDownload": true }), true),
+            (json!({ "errorText": "net::ERR_ABORTED", "isDownload": false }), false),
+            (json!({ "errorText": "net::ERR_ABORTED" }), false),
+        ] {
+            let driver = CdpTabDriver::new(Arc::new(NavigateCdp { events: events.clone(), answer }));
+            match driver.navigate("https://example.test/file", None).await {
+                Err(DriverError::Navigation(error)) => {
+                    assert_eq!(error.kind, NavigationErrorKind::Aborted);
+                    assert_eq!(error.is_download, expected);
+                    assert!(error.allowlist.is_none());
+                }
+                other => panic!("expected a navigation error, got {other:?}"),
+            }
+        }
     }
 }

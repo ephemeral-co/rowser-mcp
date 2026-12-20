@@ -8,10 +8,7 @@ pub fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 
 /// Origin and path only: query strings and fragments can carry tokens.
 pub fn short_url(raw: &str) -> String {
-    match url::Url::parse(raw) {
-        Ok(url) if url.has_host() => format!("{}{}", url.origin().ascii_serialization(), url.path()).chars().take(200).collect(),
-        _ => raw.chars().take(200).collect(),
-    }
+    browse_core::safe_url(raw)
 }
 
 pub const EXTENSION_PROTOCOL_VERSION: i64 = 3;

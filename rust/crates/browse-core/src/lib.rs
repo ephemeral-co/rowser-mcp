@@ -1007,6 +1007,15 @@ pub enum Content {
     },
 }
 
+/// A safe display form of a URL: origin and path only. Query strings and fragments can carry tokens or PII, so
+/// error text and structured metadata never include them (at most 200 characters).
+pub fn safe_url(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(url) if url.has_host() => format!("{}{}", url.origin().ascii_serialization(), url.path()).chars().take(200).collect(),
+        _ => raw.chars().take(200).collect(),
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ToolOutput {
     pub content: Vec<Content>,
@@ -1017,12 +1026,170 @@ pub struct ToolOutput {
     pub structured_content: Option<Value>,
 }
 
+/// A structured tool error (MCP `isError: true`): a stable `code`, a human `message`, whether retrying the same
+/// call can work, an optional `retry_after_ms`, a concrete `next_action`, the relay `tab` id, the `layer` that
+/// failed, and `details` with safe metadata only. Never page text, titles, URLs with queries, secrets or PII.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolError {
+    pub code: String,
+    pub message: String,
+    pub retryable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+    #[serde(default)]
+    pub next_action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+}
+
+impl ToolError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            retryable: false,
+            retry_after_ms: None,
+            next_action: String::new(),
+            tab: None,
+            layer: None,
+            details: None,
+            tool: None,
+        }
+    }
+
+    pub fn retryable(mut self, after_ms: u64) -> Self {
+        self.retryable = true;
+        self.retry_after_ms = Some(after_ms);
+        self
+    }
+
+    pub fn next_action(mut self, action: impl Into<String>) -> Self {
+        self.next_action = action.into();
+        self
+    }
+
+    pub fn tab(mut self, tab: i64) -> Self {
+        self.tab = Some(tab);
+        self
+    }
+
+    pub fn layer(mut self, layer: impl Into<String>) -> Self {
+        self.layer = Some(layer.into());
+        self
+    }
+
+    pub fn details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
+    }
+
+    pub fn tool(mut self, tool: impl Into<String>) -> Self {
+        self.tool = Some(tool.into());
+        self
+    }
+
+    /// Classifies a free-form tool error into a stable code when it isn't already a typed [`ToolError`]. The
+    /// message is preserved; only metadata (code, retryable, next_action) is inferred.
+    pub fn classify(message: &str) -> Self {
+        let lower = message.to_ascii_lowercase();
+        let (code, retryable, next_action) = if lower.contains("is busy") || lower.contains("another execute") {
+            ("TAB_BUSY", Some(1_000), "Wait for the call in that tab to finish, then try again.")
+        } else if lower.contains("is leased") || lower.contains("leased by") || lower.contains("no live lease") {
+            ("TAB_LEASED", None, "Wait for the lease to expire or release it, then try again.")
+        } else if lower.contains("read-only") || lower.contains("browse blocked") {
+            ("TAB_READ_ONLY", None, "Use a tab that isn't read-only, or ask the user to perform the action.")
+        } else if lower.contains("target crashed") {
+            ("TAB_CRASHED", None, "Open a new tab at the URL you need; this tab is gone.")
+        } else if lower.contains("stuck on a chrome error page") || lower.contains("cannot attach to this target") {
+            ("TAB_UNATTACHABLE", None, "Close the tab and open a new one at the URL you need.")
+        } else if lower.contains("is gone") || lower.contains("closed") || lower.contains("no tab with given id") {
+            ("TAB_GONE", None, "Check the tab list and open a new tab if needed.")
+        } else if lower.contains("is not connected") || lower.contains("not connected") || lower.contains("isn't connected") {
+            ("BROWSER_DISCONNECTED", Some(5_000), "Open the browser and make sure the browse extension is connected, then retry.")
+        } else if lower.contains("did not answer") || lower.contains("timed out") || lower.contains("did not finish within") {
+            ("TOOL_TIMEOUT", Some(2_000), "Wait a moment and retry; if it keeps happening, check the tab and browser.")
+        } else if lower.contains("allowlist") || lower.contains("allowed origins") {
+            ("NAV_ALLOWLIST_REFUSED", None, "Open a new tab with allowedOrigins that includes the destination, or ask the user.")
+        } else if lower.contains("needs a")
+            || lower.contains("requires")
+            || lower.contains("invalid")
+            || lower.contains("must be")
+            || lower.contains("lowercase slug")
+            || lower.contains("unknown action")
+            || lower.contains("owner must match")
+        {
+            ("INVALID_ARGS", None, "Check the tool arguments and call again with valid values.")
+        } else {
+            ("TOOL_ERROR", None, "Read the message and adjust the call; retry only if the condition may clear.")
+        };
+        let mut error = Self::new(code, message.to_string()).next_action(next_action);
+        if let Some(ms) = retryable {
+            error = error.retryable(ms);
+        }
+        error
+    }
+
+    /// The MCP text envelope: a single-line JSON object `{"error":{...}}` followed by the human message.
+    pub fn render(&self, human: &str) -> String {
+        let json =
+            serde_json::to_string(&serde_json::json!({ "error": self })).unwrap_or_else(|_| "{\"error\":{\"code\":\"TOOL_ERROR\",\"retryable\":false}}".into());
+        if human.trim().is_empty() { json } else { format!("{json}\n{human}") }
+    }
+}
+
+impl std::fmt::Display for ToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ToolError {}
+
 impl ToolOutput {
     pub fn text(text: impl Into<String>) -> Self {
         Self { content: vec![Content::Text { text: text.into() }], is_error: false, structured_content: None }
     }
     pub fn error(text: impl Into<String>) -> Self {
         Self { content: vec![Content::Text { text: text.into() }], is_error: true, structured_content: None }
+    }
+    /// An error with the structured JSON envelope as the first line and the human message after it.
+    pub fn error_typed(error: &ToolError) -> Self {
+        Self::error(error.render(&error.message))
+    }
+    /// Like [`ToolOutput::error_typed`], with an explicit human message (e.g. an anyhow chain) after the envelope.
+    pub fn error_typed_with(error: &ToolError, human: impl Into<String>) -> Self {
+        Self::error(error.render(&human.into()))
+    }
+    /// Converts an `anyhow::Error` to an MCP error output: a typed [`ToolError`] anywhere in the chain keeps its
+    /// code/metadata; any other error gets a classified fallback envelope so every tool error has a parseable
+    /// first line `{"error":{...}}` while the human text stays after it.
+    pub fn from_anyhow(error: &anyhow::Error) -> Self {
+        let human = format!("{error:#}");
+        if let Some(typed) = error.downcast_ref::<ToolError>() {
+            let mut typed = typed.clone();
+            if typed.message.trim().is_empty() {
+                typed.message = human.clone();
+            }
+            Self::error_typed_with(&typed, human)
+        } else {
+            Self::error_typed_with(&ToolError::classify(&human), human)
+        }
+    }
+    /// Whether this output already starts with the structured `{"error":...}` envelope line.
+    pub fn has_error_envelope(&self) -> bool {
+        self.content
+            .iter()
+            .find_map(|content| match content {
+                Content::Text { text } => Some(text),
+                Content::Image { .. } => None,
+            })
+            .is_some_and(|text| text.trim_start().starts_with("{\"error\":"))
     }
 }
 

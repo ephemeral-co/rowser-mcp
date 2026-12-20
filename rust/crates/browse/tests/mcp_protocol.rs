@@ -371,6 +371,15 @@ fn error_text(result: &Value) -> String {
     result["content"][0]["text"].as_str().unwrap_or_default().to_string()
 }
 
+/// The human message of a tool error: the text after the structured `{"error":...}` envelope line.
+fn error_message(result: &Value) -> String {
+    let text = error_text(result);
+    match text.split_once('\n') {
+        Some((first, rest)) if first.trim_start().starts_with("{\"error\":") => rest.to_string(),
+        _ => text,
+    }
+}
+
 fn list_tabs(mcp: &mut Mcp) -> Value {
     text(&mcp.request("tools/call", json!({ "name": "tabs", "arguments": {}, "_meta": modern_meta() })))
 }
@@ -622,7 +631,7 @@ fn lease_binds_to_the_mcp_session_id_per_request() {
     // beta with no owner is simply held by alpha (the holder exception), explicitly matching alpha renews.
     let spoof = call(&mut beta, session_meta(BETA), "lease", json!({ "action": "acquire", "tab": tab1, "owner": ALPHA }));
     assert_eq!(spoof["isError"], json!(true), "{spoof}");
-    assert_eq!(error_text(&spoof), "owner must match the calling session");
+    assert_eq!(error_message(&spoof), "owner must match the calling session");
     let serialized = spoof.to_string();
     assert!(!serialized.contains(ALPHA) && !serialized.contains(BETA), "{serialized}");
     let contested = call(&mut beta, session_meta(BETA), "lease", json!({ "action": "acquire", "tab": tab1 }));
@@ -780,12 +789,12 @@ fn lease_binds_to_the_mcp_session_id_per_request() {
     let tab8 = opened(&mut alpha, modern_meta());
     let mismatch = direct(Some(BETA), json!({ "action": "acquire", "tab": tab1, "owner": ALPHA }));
     assert_eq!(mismatch["isError"], json!(true), "{mismatch}");
-    assert_eq!(error_text(&mismatch), "owner must match the calling session");
+    assert_eq!(error_message(&mismatch), "owner must match the calling session");
     assert!(!mismatch.to_string().contains(ALPHA) && !mismatch.to_string().contains(BETA), "{mismatch}");
     for arguments in [json!({ "action": "acquire", "tab": tab8, "owner": "worker-direct" }), json!({ "action": "acquire", "tab": tab8 })] {
         let invalid = direct(Some("bad session"), arguments);
         assert_eq!(invalid["isError"], json!(true), "{invalid}");
-        assert_eq!(error_text(&invalid), "invalid session header");
+        assert_eq!(error_message(&invalid), "invalid session header");
     }
     let legacy = text(&direct(None, json!({ "action": "acquire", "tab": tab8, "owner": "worker-direct" })));
     assert_eq!(legacy["owner"], json!("worker-direct"), "{legacy}");
@@ -816,7 +825,7 @@ fn lease_binds_to_the_mcp_session_id_per_request() {
     let split = raw_response.windows(4).position(|window| window == b"\r\n\r\n").expect("an HTTP response head");
     let unreadable: Value = serde_json::from_slice(&raw_response[split + 4..]).unwrap();
     assert_eq!(unreadable["isError"], json!(true), "{unreadable}");
-    assert_eq!(error_text(&unreadable), "invalid session header", "{unreadable}");
+    assert_eq!(error_message(&unreadable), "invalid session header", "{unreadable}");
 
     // Rows 15 (T-SESS-05/06): canaries appear nowhere outside lease owner/holder fields -- not in `status` or
     // `tabs` output, and not in the relay log, which records lease refusals generically.
@@ -1210,7 +1219,7 @@ fn debug_stderr_and_relay_log_carry_no_session_canaries() {
     // Mismatch (spoof) and contested acquires: generic or holder-naming results, neither session in the log.
     let spoof = call(&mut beta, session_meta(BETA), "lease", json!({ "action": "acquire", "tab": tab, "owner": ALPHA }));
     assert_eq!(spoof["isError"], json!(true), "{spoof}");
-    assert_eq!(error_text(&spoof), "owner must match the calling session");
+    assert_eq!(error_message(&spoof), "owner must match the calling session");
     assert!(!spoof.to_string().contains(ALPHA) && !spoof.to_string().contains(BETA), "{spoof}");
     let contested = call(&mut beta, session_meta(BETA), "lease", json!({ "action": "acquire", "tab": tab }));
     assert_eq!(contested["isError"], json!(true), "{contested}");

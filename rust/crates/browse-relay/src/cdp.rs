@@ -110,6 +110,21 @@ impl Cdp for TabCdp {
         let protected = self.relay.st().tabs.get(&self.tab).and_then(Tab::extension).is_some_and(|e| e.protected_ui);
         let timeout = protected.then_some(PROTECTED_UI_TIMEOUT);
         let result = self.relay.debugger(self.tab, session_id, method, params, timeout).await.map_err(cdp_error)?;
+        // A Page.navigate Chrome aborted because the relay's allowlist stop cancelled it: report the refusal itself,
+        // never a bare ERR_ABORTED. (The reverse race, where the abort reaches the call before the stop is recorded,
+        // is resolved by the grace period in serve's error_output.)
+        if method == "Page.navigate"
+            && session_id.is_none()
+            && let Some(error_text) = result.get("errorText").and_then(Value::as_str).filter(|e| e.contains("ERR_ABORTED"))
+            && let Some(warning) = self.relay.take_allowlist_stop(self.tab, crate::tabs::ALLOWLIST_STOP_WINDOW)
+        {
+            return Err(CdpError::Navigation(browse_core::NavigationError {
+                kind: browse_core::NavigationErrorKind::Aborted,
+                detail: error_text.to_string(),
+                is_download: result.get("isDownload").and_then(Value::as_bool).unwrap_or(false),
+                allowlist: Some(warning),
+            }));
+        }
         if auto_attach {
             self.replay_children();
         }

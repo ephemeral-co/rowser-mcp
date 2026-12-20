@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
-use browse_core::{Arg as DriverArg, DragOutcome, TabOptions, Tool, ToolContext, ToolOutput, ToolSpec};
+use browse_core::{Arg as DriverArg, DragOutcome, TabOptions, Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
 use serde_json::{Map, Value, json};
 
 use crate::actions::{self, PointerOptions};
@@ -64,12 +64,19 @@ impl Tool for PageTool {
         .await
         {
             Ok(Ok(output)) => Ok(output),
-            Ok(Err(error)) => Ok(ToolOutput::error(error.to_string())),
-            Err(_) => Ok(ToolOutput::error(format!(
-                "{} did not finish within {} s: the browser stopped answering (the relay or extension may be restarting). Try again; if it keeps happening, check the tab",
-                self.name,
-                limit.as_secs()
-            ))),
+            Ok(Err(error)) => Ok(ToolOutput::from_anyhow(&error)),
+            Err(_) => {
+                let message = format!(
+                    "{} did not finish within {} s: the browser stopped answering (the relay or extension may be restarting). Try again; if it keeps happening, check the tab",
+                    self.name,
+                    limit.as_secs()
+                );
+                let error = ToolError::new("TOOL_TIMEOUT", message)
+                    .retryable(2_000)
+                    .next_action("Wait a moment and retry; if it keeps happening, check the tab and browser.")
+                    .layer("page");
+                Ok(ToolOutput::error_typed(&error))
+            }
         }
     }
 }

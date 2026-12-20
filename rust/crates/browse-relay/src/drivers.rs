@@ -472,6 +472,7 @@ impl Relay {
                     last_used_at: browse_core::time::now_iso(),
                     fresh_popup,
                     closing: false,
+                    allowlist_stop: None,
                     driver: Some(guarded),
                     transport: TabTransport::Direct(DirectTab { entry: entry.clone(), raw_driver: raw, observer: None }),
                 },

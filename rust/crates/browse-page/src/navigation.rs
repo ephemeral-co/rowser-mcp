@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use browse_core::{DriverError, LoadState, NavigationErrorKind, NavigationId};
-use serde_json::Value;
+use browse_core::{DriverError, LoadState, NavigationErrorKind, NavigationId, ToolError, safe_url};
+use serde_json::{Value, json};
 
 use crate::page::{TabEvent, TabPage, v};
 use crate::state::PageTab;
@@ -193,9 +193,63 @@ async fn blocking_dialog(page: &Arc<TabPage>) {
     }
 }
 
+/// Whether a newer navigation started (or landed) in the tab while this one was in flight: Chromium answers
+/// `net::ERR_ABORTED` to the superseded navigation. Our own navigation's start event has the same URL, so only a
+/// different URL counts.
+fn aborted_superseded(page: &Arc<TabPage>, seq: u64, url: &str) -> bool {
+    if page.pending_navigation().is_some_and(|pending| pending != url) {
+        return true;
+    }
+    page.events_since(seq).iter().any(|event| match event {
+        TabEvent::NavigationStarted { url: started } => started != url,
+        TabEvent::Navigated { url: landed, .. } => landed != url,
+        _ => false,
+    })
+}
+
+/// The structured error for an aborted navigation, by cause: a relay allowlist stop that raced the abort (P0-4), a
+/// response that became a download, a newer navigation, or the page cancelling it (P0-3).
+fn aborted_error(safe: &str, tab: browse_core::TabId, nav_err: &browse_core::NavigationError, superseded: bool) -> ToolError {
+    if let Some(warning) = nav_err.allowlist.clone() {
+        return ToolError::new("NAV_ALLOWLIST_REFUSED", warning)
+            .next_action("Open a new tab with allowedOrigins that includes the destination, or ask the user before going elsewhere.")
+            .layer("relay")
+            .tab(tab)
+            .details(json!({ "net_error": nav_err.detail, "is_download": nav_err.is_download, "allowlist": true }));
+    }
+    if nav_err.is_download {
+        return ToolError::new(
+            "NAV_ABORTED_DOWNLOAD",
+            format!("Navigation to {safe} was aborted ({}) because the response is a download, not a page", nav_err.detail),
+        )
+        .next_action("The URL downloads a file: use the downloads/files flow or another URL; retrying navigate won't load a page.")
+        .layer("page")
+        .tab(tab)
+        .details(json!({ "net_error": nav_err.detail, "is_download": true }));
+    }
+    if superseded {
+        return ToolError::new(
+            "NAV_ABORTED_SUPERSEDED",
+            format!("Navigation to {safe} was aborted ({}) because a newer navigation started first", nav_err.detail),
+        )
+        .retryable(1_000)
+        .next_action("Wait for the newer navigation to finish, take a snapshot or check the URL, then retry once if needed.")
+        .layer("page")
+        .tab(tab)
+        .details(json!({ "net_error": nav_err.detail, "is_download": false, "superseded": true }));
+    }
+    ToolError::new("NAV_ABORTED_PAGE_CANCELLED", format!("Navigation to {safe} was aborted ({}): the page cancelled it", nav_err.detail))
+        .next_action("Check the page and any dialog, then try again if appropriate.")
+        .layer("page")
+        .tab(tab)
+        .details(json!({ "net_error": nav_err.detail, "is_download": false }))
+}
+
 pub async fn goto(page: &Arc<TabPage>, url: &str, wait: WaitUntil, timeout: Duration, referrer: Option<&str>) -> Result<NavResult> {
     let deadline = Instant::now() + timeout;
     let seq = page.event_seq();
+    let safe = safe_url(url);
+    let tab = page.tab();
     let result = tokio::select! {
         result = page.driver().navigate(url, referrer) => result,
         _ = tokio::time::sleep_until(deadline.into()) => return Ok(NavResult { timed_out: true, pending: Some(url.to_string()) }),
@@ -204,12 +258,22 @@ pub async fn goto(page: &Arc<TabPage>, url: &str, wait: WaitUntil, timeout: Dura
     let navigation = match result {
         Ok(nav) => nav,
         Err(DriverError::Navigation(nav_err)) => match nav_err.kind {
-            NavigationErrorKind::Blocked => bail!(
-                "Navigation to the data: URL failed ({}): browsers block some top-level data: URL navigations. Serve the content from a real URL, or set it with eval (document.body.innerHTML = …)",
-                nav_err.detail
-            ),
+            NavigationErrorKind::Blocked => {
+                let error = ToolError::new(
+                    "NAV_BLOCKED_DATA_URL",
+                    format!(
+                        "Navigation to the data: URL failed ({}): browsers block some top-level data: URL navigations. Serve the content from a real URL, or set it with eval (document.body.innerHTML = …)",
+                        nav_err.detail
+                    ),
+                )
+                .next_action("Serve the content from a real URL, or set it with eval.")
+                .layer("page")
+                .tab(tab)
+                .details(json!({ "net_error": nav_err.detail }));
+                return Err(error.into());
+            }
             NavigationErrorKind::Aborted => {
-                bail!("Navigation to {url} was aborted ({}): the response may be a download (check downloads), or the page cancelled it", nav_err.detail)
+                return Err(aborted_error(&safe, tab, &nav_err, aborted_superseded(page, seq, url)).into());
             }
             NavigationErrorKind::Failed => {
                 // Chrome still commits its error page for a failed navigation, a moment after the failure: wait for
@@ -218,14 +282,34 @@ pub async fn goto(page: &Arc<TabPage>, url: &str, wait: WaitUntil, timeout: Dura
                     page.events_since(seq).iter().any(|e| matches!(e, TabEvent::Navigated { same_document: false, .. }))
                 })
                 .await;
-                bail!("Navigation to {url} failed: {}", nav_err.detail)
+                let transient = ["ERR_NAME_NOT_RESOLVED", "ERR_CONNECTION", "ERR_TIMED_OUT", "ERR_INTERNET_DISCONNECTED", "ERR_NETWORK_CHANGED"]
+                    .iter()
+                    .any(|needle| nav_err.detail.contains(needle));
+                let mut error = ToolError::new("NAV_FAILED", format!("Navigation to {safe} failed: {}", nav_err.detail))
+                    .next_action("Check the URL and the network, then try again if appropriate.")
+                    .layer("page")
+                    .tab(tab)
+                    .details(json!({ "net_error": nav_err.detail, "is_download": false }));
+                if transient {
+                    error = error.retryable(2_000);
+                }
+                return Err(error.into());
             }
         },
         // Chrome refuses an extension's navigation to the Web Store with a bare "Not allowed"; say why, so it isn't
         // read as a lost connection.
-        Err(DriverError::Protocol(message)) if is_web_store(url) => bail!(
-            "Navigation to {url} was refused ({message}): browsers don't let extensions open or control the Chrome Web Store, so browse can't use this page. The connection is fine; don't ask the user to reconnect or lend a tab. If the user needs this page, ask them to open it themselves."
-        ),
+        Err(DriverError::Protocol(message)) if is_web_store(url) => {
+            let error = ToolError::new(
+                "NAV_WEBSTORE_REFUSED",
+                format!(
+                    "Navigation to {safe} was refused ({message}): browsers don't let extensions open or control the Chrome Web Store, so browse can't use this page. The connection is fine; don't ask the user to reconnect or lend a tab. If the user needs this page, ask them to open it themselves."
+                ),
+            )
+            .next_action("Ask the user to open this page themselves.")
+            .layer("page")
+            .tab(tab);
+            return Err(error.into());
+        }
         Err(error) => return Err(crate::page::driver_error(error)),
     };
     let Some(navigation) = navigation else {
@@ -528,5 +612,33 @@ mod tests {
         assert!(url_matches("/docs/us", "https://a.example/docs/us/x").unwrap());
         assert!(!url_matches("/docs/us", "https://a.example/d").unwrap());
         assert!(url_matches("/ORDERS/i", "https://a.example/ORDERS/i").unwrap());
+    }
+
+    /// P0-3/P0-4/P0-5: each abort cause gets its own structured code, and the URL's query (a canary) never appears.
+    #[test]
+    fn aborted_navigations_are_classified_and_never_carry_the_url_query() {
+        use browse_core::{NavigationError, NavigationErrorKind};
+        let nav = |detail: &str, is_download: bool, allowlist: Option<&str>| NavigationError {
+            kind: NavigationErrorKind::Aborted,
+            detail: detail.into(),
+            is_download,
+            allowlist: allowlist.map(str::to_string),
+        };
+        let safe = safe_url("https://example.test/path?token=CANARY-SECRET");
+        assert_eq!(safe, "https://example.test/path");
+        let download = aborted_error(&safe, 7, &nav("net::ERR_ABORTED", true, None), false);
+        assert_eq!((download.code.as_str(), download.retryable), ("NAV_ABORTED_DOWNLOAD", false));
+        assert_eq!(download.details.as_ref().unwrap()["is_download"], json!(true));
+        let superseded = aborted_error(&safe, 7, &nav("net::ERR_ABORTED", false, None), true);
+        assert_eq!((superseded.code.as_str(), superseded.retryable), ("NAV_ABORTED_SUPERSEDED", true));
+        assert!(superseded.retry_after_ms.is_some());
+        let allowlist = aborted_error(&safe, 7, &nav("net::ERR_ABORTED", false, Some("Domain allowlist: stopped")), false);
+        assert_eq!(allowlist.code, "NAV_ALLOWLIST_REFUSED");
+        assert_eq!(allowlist.message, "Domain allowlist: stopped");
+        let cancelled = aborted_error(&safe, 7, &nav("net::ERR_ABORTED", false, None), false);
+        assert_eq!((cancelled.code.as_str(), cancelled.retryable), ("NAV_ABORTED_PAGE_CANCELLED", false));
+        for error in [download, superseded, allowlist, cancelled] {
+            assert!(!error.message.contains("CANARY-SECRET"), "{}", error.message);
+        }
     }
 }

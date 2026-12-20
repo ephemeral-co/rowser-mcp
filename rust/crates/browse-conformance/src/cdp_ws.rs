@@ -274,6 +274,7 @@ fn map(error: CdpError) -> DriverError {
         CdpError::TargetClosed => DriverError::Closed(CloseReason::Closed),
         CdpError::Timeout(ms) => DriverError::Timeout(Duration::from_millis(ms)),
         CdpError::Protocol(message) => DriverError::Protocol(message),
+        CdpError::Navigation(navigation) => DriverError::Navigation(navigation),
     }
 }
 

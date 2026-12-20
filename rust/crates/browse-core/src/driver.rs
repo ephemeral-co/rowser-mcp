@@ -163,6 +163,10 @@ pub enum NavigationErrorKind {
 pub struct NavigationError {
     pub kind: NavigationErrorKind,
     pub detail: String,
+    /// `Page.navigate`'s `isDownload` (Chromium 2025+); false when the field is absent.
+    pub is_download: bool,
+    /// A relay allowlist stop that cancelled this navigation (the stopLoading × abort race), as its user-facing warning.
+    pub allowlist: Option<String>,
 }
 
 impl fmt::Display for NavigationError {

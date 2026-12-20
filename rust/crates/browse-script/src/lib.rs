@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use browse_core::{Content, TabId, Tool, ToolContext, ToolOutput, ToolSpec};
+use browse_core::{Content, TabId, Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
 use serde_json::{Value, json};
 
 pub use engine::CPU_SLICE;
@@ -73,14 +73,16 @@ impl Tool for ExecuteTool {
 
     async fn call(&self, ctx: ToolContext, args: Value) -> anyhow::Result<ToolOutput> {
         let Some(code) = args.get("code").and_then(Value::as_str).filter(|c| !c.trim().is_empty()) else {
-            return Ok(ToolOutput::error("execute needs code"));
+            return Ok(ToolOutput::error_typed(
+                &ToolError::new("INVALID_ARGS", "execute needs code").next_action("Pass the JavaScript to run in `code`.").layer("script"),
+            ));
         };
         let timeout_ms = args.get("timeoutMs").and_then(Value::as_u64).unwrap_or(DEFAULT_TIMEOUT_MS);
         let tab = match args.get("tab").filter(|value| !value.is_null()) {
             None => None,
             Some(value) => match ctx.browser.resolve_tab(value) {
                 Ok(tab) => Some(tab),
-                Err(error) => return Ok(ToolOutput::error(format!("{error:#}"))),
+                Err(error) => return Ok(ToolOutput::from_anyhow(&error)),
             },
         };
         let started = std::time::Instant::now();
@@ -88,7 +90,7 @@ impl Tool for ExecuteTool {
         let slot = match tab {
             Some(tab) => match state_slot(&ctx, tab).await {
                 Ok(slot) => Some(slot),
-                Err(error) => return Ok(ToolOutput::error(format!("{error:#}"))),
+                Err(error) => return Ok(ToolOutput::from_anyhow(&error)),
             },
             None => None,
         };
@@ -99,10 +101,12 @@ impl Tool for ExecuteTool {
                 ms => match tokio::time::timeout(std::time::Duration::from_millis(ms), slot.clone().lock_owned()).await {
                     Ok(guard) => Some(guard),
                     Err(_) => {
-                        return Ok(ToolOutput::error(format!(
-                            "execute timed out after {ms} ms waiting for another execute in tab {} to finish",
-                            tab.unwrap_or_default()
-                        )));
+                        let message = format!("execute timed out after {ms} ms waiting for another execute in tab {} to finish", tab.unwrap_or_default());
+                        let error = ToolError::new("EXECUTE_TAB_BUSY", message)
+                            .retryable(1_000)
+                            .next_action("Wait for the other execute in that tab to finish, then try again.")
+                            .layer("script");
+                        return Ok(ToolOutput::error_typed(&error));
                     }
                 },
             },
